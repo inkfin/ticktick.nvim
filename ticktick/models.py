@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from enum import IntEnum
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 
 class Priority(IntEnum):
@@ -44,6 +44,7 @@ class Task(BaseModel):
     startDate: datetime | None = None
     timeZone: str | None = None
     isAllDay: bool = False
+    kind: str | None = None          # "TEXT" | "NOTE" | "CHECKLIST"
     tags: list[str] = Field(default_factory=list)
     items: list[ChecklistItem] = Field(default_factory=list)
     parentId: str | None = None
@@ -52,6 +53,23 @@ class Task(BaseModel):
     modifiedTime: datetime | None = None
 
     model_config = {"extra": "ignore"}
+
+    @field_serializer("dueDate", "startDate", "createdTime", "modifiedTime")
+    def _serialize_dt(self, dt: datetime | None) -> str | None:
+        """Always serialize datetimes as UTC with +0000 offset.
+
+        The TickTick API requires timezone-aware ISO strings like
+        "2025-06-01T00:00:00+0000".  Naive datetimes (from dateparser when no
+        tz is specified) are assumed to be local time and converted to UTC.
+        """
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            # Treat naive datetime as local, convert to UTC
+            dt = dt.astimezone(timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
 
     def _local_dt(self, dt: datetime) -> datetime:
         """Convert a UTC datetime to the task's timeZone (or system local)."""

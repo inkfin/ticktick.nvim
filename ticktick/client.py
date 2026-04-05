@@ -79,13 +79,13 @@ class TickTickClient:
 
     def create_task(self, task: Task) -> Task:
         # Always omit `id` on creation — the server assigns it
-        data = self._request("POST", "/task", json=task.model_dump(exclude_none=True, exclude={"id"}))
+        data = self._request("POST", "/task", json=task.model_dump(mode="json", exclude_none=True, exclude={"id"}))
         return Task(**data)
 
     def update_task(self, task: Task) -> Task:
         if not task.id:
             raise ValueError("Task must have an id to update.")
-        data = self._request("POST", f"/task/{task.id}", json=task.model_dump(exclude_none=True))
+        data = self._request("POST", f"/task/{task.id}", json=task.model_dump(mode="json", exclude_none=True))
         return Task(**data)
 
     def complete_task(self, project_id: str, task_id: str) -> None:

@@ -1,35 +1,43 @@
---- ticktick.nvim — Phase 2 MVP
+--- ticktick.nvim — Plugin entry point
 ---
 --- Setup:
 ---   require("ticktick").setup({
----     cli             = "ticktick",    -- path to the CLI binary
----     default_project = "Inbox",       -- project opened by :TickTickInbox
----     keymaps         = true,          -- set buffer-local keymaps
+---     cli             = "ticktick",   -- path to the CLI binary
+---     default_project = nil,          -- project shown by :Ticktick
+---     keymaps         = true,         -- set buffer-local keymaps in task buffer
 ---   })
 ---
 --- Commands:
----   :TickTickInbox   — open / refresh Inbox task list
----   :TickTickAdd     — prompt for a title → create task
----   :TickTickDone    — complete task on the current line
----   :TickTickSync    — pull latest data from the API
+---   :Ticktick       open the task panel (fetches tasks automatically)
+---   :TicktickSync   pull latest data from the API
 ---
---- Buffer keymaps (when keymaps = true):
----   <CR>  complete task on current line
----   a     add a new task
----   dd    delete task on current line
----   e     edit task on current line in $EDITOR
----   r     refresh (re-list from cache)
----   q     close the buffer
+--- Panel keymaps (when keymaps = true):
+---   <CR>    show task details in a floating window
+---   e       edit task under cursor in interactive form (nui.nvim)
+---   <Space> complete task on current line
+---   a       add a new task
+---   A       add a subtask under the task on the current line
+---   dd      delete task on current line
+---   r       refresh (re-fetch from cache)
+---   s       sync (pull latest data from API)
+---   p       switch project context
+---   q       close the panel
+---
+--- Statusline integration:
+---   require("ticktick").statusline()
 
 local M = {}
 
-local jobs = require("ticktick.jobs")
-local buf  = require("ticktick.buf")
+local jobs      = require("ticktick.jobs")
+local buf       = require("ticktick.buf")
+local highlight = require("ticktick.highlight")
+local picker    = require("ticktick.picker")
+local form      = require("ticktick.form")
 
 ---@class TickTickConfig
----@field cli             string    Path to the `ticktick` binary
----@field default_project string|nil  Project to show in :TickTickInbox
----@field keymaps         boolean   Set buffer-local keymaps (default true)
+---@field cli             string      Path to the `ticktick` binary
+---@field default_project string|nil  Project shown in :TickTick
+---@field keymaps         boolean     Set buffer-local keymaps (default true)
 
 ---@type TickTickConfig
 M.config = {
@@ -40,11 +48,14 @@ M.config = {
 
 -- ── Internal state ────────────────────────────────────────────────────────────
 
----@type integer|nil  handle to the task-list scratch buffer
+---@type integer|nil  scratch buffer handle
 local _task_buf = nil
 
----@type table[]  last fetched task objects (JSON-decoded)
+---@type table[]  last-fetched task objects (decoded JSON)
 local _tasks = {}
+
+---@type table[]  line_tasks parallel to rendered buffer lines (for highlights)
+local _line_tasks = {}
 
 -- ── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -52,90 +63,166 @@ local _tasks = {}
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
   jobs._config = M.config
+  highlight.setup()
 
-  -- Register user commands
-  vim.api.nvim_create_user_command("TickTickInbox", function()
-    M.open_inbox()
-  end, { desc = "Open TickTick task list" })
-
-  vim.api.nvim_create_user_command("TickTickAdd", function()
-    M.prompt_add()
-  end, { desc = "Add a new TickTick task" })
-
-  vim.api.nvim_create_user_command("TickTickDone", function()
-    M.done_current_line()
-  end, { desc = "Complete the task on the current line" })
-
-  vim.api.nvim_create_user_command("TickTickSync", function()
-    M.sync()
-  end, { desc = "Sync TickTick tasks from API" })
+  vim.api.nvim_create_user_command("Ticktick",     function() M.open()  end, { desc = "Open Ticktick task panel" })
+  vim.api.nvim_create_user_command("TicktickSync", function() M.sync()  end, { desc = "Sync Ticktick tasks from API" })
 end
 
 -- ── Helpers ───────────────────────────────────────────────────────────────────
 
----@return table|nil  task under cursor, or nil
+local function _notify(msg, level)
+  vim.notify(msg, level or vim.log.levels.INFO, { title = "Ticktick" })
+end
+
+---@return table|nil  task object (or item wrapper) under cursor, or nil
 local function _task_at_cursor()
   local win = vim.api.nvim_get_current_win()
   local row = vim.api.nvim_win_get_cursor(win)[1]
-  local line = vim.api.nvim_buf_get_lines(
-    vim.api.nvim_win_get_buf(win), row - 1, row, false
-  )[1] or ""
+  -- First try the parallel _line_tasks table (handles both tasks and items)
+  local entry = _line_tasks[row]
+  if entry then return entry end
+  -- Fallback: parse the line for a top-level task id
+  local line = (vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win), row - 1, row, false))[1] or ""
   local parsed = buf.parse_line(line)
   if not parsed then return nil end
-
-  -- Find the matching task object by short ID prefix
   for _, t in ipairs(_tasks) do
-    if vim.startswith(t.id, parsed.id) then
-      return t
-    end
+    if vim.startswith(t.id, parsed.id) then return t end
   end
   return nil
 end
 
-local function _notify(msg, level)
-  vim.notify(msg, level or vim.log.levels.INFO, { title = "TickTick" })
-end
-
 local function _refresh_buf()
   if not _task_buf or not vim.api.nvim_buf_is_valid(_task_buf) then return end
-  local lines = buf.tasks_to_lines(_tasks)
+  local lines, line_tasks = buf.tasks_to_lines(_tasks)
+  _line_tasks = line_tasks
   if #lines == 0 then
-    lines = { "(no tasks — run :TickTickSync to fetch)" }
+    lines = { "(no tasks — run :TickTickSync to fetch from API)" }
   end
   buf.set_lines(_task_buf, lines)
+  highlight.apply(_task_buf, lines, line_tasks)
+end
+
+--- Show a floating detail window for a task or checklist item.
+local function _show_detail(entry)
+  if entry._is_item then
+    -- Show item info inline (items have no dedicated API endpoint)
+    local item   = entry.item
+    local parent = entry.parent
+    local check  = (item.status ~= 0) and "✓" or "○"
+    local lines  = {
+      string.format("  %s  %s", check, item.title),
+      "",
+      string.format("  Parent: %s", parent.title),
+      string.format("  Item ID: %s", item.id),
+    }
+    local width  = math.min(60, vim.o.columns - 4)
+    local height = #lines + 2
+    local fbuf   = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, lines)
+    vim.bo[fbuf].modifiable = false
+    vim.api.nvim_open_win(fbuf, true, {
+      relative  = "editor",
+      width     = width,
+      height    = height,
+      row       = math.floor((vim.o.lines - height) / 2),
+      col       = math.floor((vim.o.columns - width) / 2),
+      style     = "minimal",
+      border    = "rounded",
+      title     = " " .. item.title .. " ",
+      title_pos = "center",
+    })
+    vim.keymap.set("n", "q",     "<cmd>close<CR>", { buffer = fbuf, silent = true })
+    vim.keymap.set("n", "<Esc>", "<cmd>close<CR>", { buffer = fbuf, silent = true })
+    vim.keymap.set("n", "e", function()
+      vim.cmd("close")
+      M._edit_item(entry)
+    end, { buffer = fbuf, silent = true, desc = "TickTick: edit item" })
+    return
+  end
+
+  -- Regular task
+  jobs.run({ "task", "show", string.sub(entry.id, 1, 8) }, function(ok, output)
+    if not ok then
+      _notify("Failed to load details:\n" .. output, vim.log.levels.ERROR)
+      return
+    end
+    local lines  = vim.split(output, "\n", { plain = true })
+    local width  = math.min(70, vim.o.columns - 4)
+    local height = math.min(#lines + 2, vim.o.lines - 4)
+    local fbuf   = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, lines)
+    vim.bo[fbuf].modifiable = false
+    vim.api.nvim_open_win(fbuf, true, {
+      relative  = "editor",
+      width     = width,
+      height    = height,
+      row       = math.floor((vim.o.lines - height) / 2),
+      col       = math.floor((vim.o.columns - width) / 2),
+      style     = "minimal",
+      border    = "rounded",
+      title     = " " .. entry.title .. " ",
+      title_pos = "center",
+    })
+    vim.keymap.set("n", "q",     "<cmd>close<CR>", { buffer = fbuf, silent = true })
+    vim.keymap.set("n", "<Esc>", "<cmd>close<CR>", { buffer = fbuf, silent = true })
+    vim.keymap.set("n", "e", function()
+      vim.cmd("close")
+      M._open_edit_form(entry)
+    end, { buffer = fbuf, silent = true, desc = "TickTick: edit task" })
+  end)
 end
 
 local function _set_buf_keymaps(b)
   if not M.config.keymaps then return end
-  local opts = { buffer = b, silent = true, noremap = true }
+  local o = { buffer = b, silent = true, noremap = true }
+  local function km(mode, lhs, fn, desc)
+    vim.keymap.set(mode, lhs, fn, vim.tbl_extend("force", o, { desc = desc }))
+  end
 
-  -- Complete task on current line
-  vim.keymap.set("n", "<CR>", function() M.done_current_line() end,
-    vim.tbl_extend("force", opts, { desc = "TickTick: complete task" }))
+  -- <CR> → show details
+  km("n", "<CR>", function()
+    local entry = _task_at_cursor()
+    if entry then _show_detail(entry)
+    else _notify("No task on this line.", vim.log.levels.WARN) end
+  end, "TickTick: show details")
 
-  -- Add a task
-  vim.keymap.set("n", "a", function() M.prompt_add() end,
-    vim.tbl_extend("force", opts, { desc = "TickTick: add task" }))
+  -- <Space> → complete
+  km("n", "<Space>", function() M.done_current_line()  end, "TickTick: complete task")
 
-  -- Delete task on current line
-  vim.keymap.set("n", "dd", function() M.delete_current_line() end,
-    vim.tbl_extend("force", opts, { desc = "TickTick: delete task" }))
+  km("n", "e", function()
+    local entry = _task_at_cursor()
+    if not entry then _notify("No task on this line.", vim.log.levels.WARN); return end
+    if entry._is_item then
+      M._edit_item(entry)
+    else
+      M._open_edit_form(entry)
+    end
+  end, "TickTick: edit")
 
-  -- Refresh from cache
-  vim.keymap.set("n", "r", function() M.refresh() end,
-    vim.tbl_extend("force", opts, { desc = "TickTick: refresh" }))
+  km("n", "a", function() M.prompt_add()          end, "TickTick: add task")
+  km("n", "A", function()
+    local entry = _task_at_cursor()
+    if not entry then _notify("No task on this line.", vim.log.levels.WARN); return end
+    local task = entry._is_item and entry.parent or entry
+    M.prompt_add_subtask(task)
+  end, "TickTick: add subtask")
 
-  -- Close buffer
-  vim.keymap.set("n", "q", function()
+  km("n", "dd",   function() M.delete_current_line() end, "TickTick: delete task")
+  km("n", "r",    function() M.refresh()             end, "TickTick: refresh")
+  km("n", "s",    function() M.sync()                end, "TickTick: sync")
+  km("n", "p",    function() M.switch_project()      end, "TickTick: switch project")
+  km("n", "q",    function()
     vim.api.nvim_buf_delete(b, { force = true })
-  end, vim.tbl_extend("force", opts, { desc = "TickTick: close" }))
+  end, "TickTick: close")
 end
 
 -- ── Public API ────────────────────────────────────────────────────────────────
 
---- Open (or focus) the Inbox task buffer and populate it from cache.
-function M.open_inbox()
-  local name = "TickTick: " .. (M.config.default_project or "Inbox")
+--- Open (or focus) the task panel and populate it.  Self-contained — fetches
+--- tasks automatically, no prior command needed.
+function M.open()
+  local name = "Ticktick: " .. (M.config.default_project or "All")
   _task_buf = buf.get_or_create_buf(name)
   buf.open_in_split(_task_buf)
   _set_buf_keymaps(_task_buf)
@@ -151,11 +238,11 @@ function M.refresh()
 
   jobs.run(args, function(ok, output)
     if not ok then
-      _notify("ticktick task list failed: " .. output, vim.log.levels.ERROR)
+      _notify("ticktick task list failed:\n" .. output, vim.log.levels.ERROR)
       return
     end
-    local decoded = vim.json.decode(output)
-    if type(decoded) ~= "table" then
+    local ok2, decoded = pcall(vim.json.decode, output)
+    if not ok2 or type(decoded) ~= "table" then
       _notify("Unexpected output from ticktick", vim.log.levels.WARN)
       return
     end
@@ -164,7 +251,8 @@ function M.refresh()
   end)
 end
 
---- Prompt the user for a task title and create it.
+
+--- Prompt for a title and create a task in the current project.
 function M.prompt_add()
   vim.ui.input({ prompt = "New task: " }, function(input)
     if not input or input == "" then return end
@@ -177,47 +265,197 @@ function M.prompt_add()
         _notify("Created: " .. input)
         M.refresh()
       else
-        _notify("Failed to create task: " .. output, vim.log.levels.ERROR)
+        _notify("Failed to create task:\n" .. output, vim.log.levels.ERROR)
       end
     end)
   end)
 end
 
---- Complete the task on the current buffer line.
-function M.done_current_line()
-  local task = _task_at_cursor()
-  if not task then
-    _notify("No task found on this line.", vim.log.levels.WARN)
-    return
-  end
-  jobs.task_done(string.sub(task.id, 1, 8), function(ok, output)
-    if ok then
-      _notify("Completed: " .. task.title)
-      M.refresh()
-    else
-      _notify("Failed: " .. output, vim.log.levels.ERROR)
-    end
+--- Prompt for a title and create a subtask under *parent_task*.
+---@param parent_task table
+function M.prompt_add_subtask(parent_task)
+  vim.ui.input({
+    prompt = string.format("Subtask of '%s': ", parent_task.title),
+  }, function(input)
+    if not input or input == "" then return end
+    local add_opts = { parent = string.sub(parent_task.id, 1, 8) }
+    jobs.task_add(input, add_opts, function(ok, output)
+      if ok then
+        _notify("Created subtask: " .. input)
+        M.refresh()
+      else
+        _notify("Failed to create subtask:\n" .. output, vim.log.levels.ERROR)
+      end
+    end)
   end)
 end
 
---- Delete the task on the current buffer line (no confirmation).
-function M.delete_current_line()
-  local task = _task_at_cursor()
-  if not task then
+--- Complete the task or checklist item on the current buffer line.
+function M.done_current_line()
+  local entry = _task_at_cursor()
+  if not entry then
     _notify("No task found on this line.", vim.log.levels.WARN)
     return
   end
-  vim.ui.input({
-    prompt = string.format("Delete '%s'? (y/N) ", task.title),
-  }, function(answer)
-    if not answer or answer:lower() ~= "y" then return end
-    jobs.task_delete(string.sub(task.id, 1, 8), function(ok, output)
+  if entry._is_item then
+    local short_parent = string.sub(entry.parent.id, 1, 8)
+    local item_id      = entry.item.id
+    jobs.item_done(short_parent, item_id, function(ok, output)
       if ok then
-        _notify("Deleted: " .. task.title)
+        _notify("Completed: " .. entry.item.title)
         M.refresh()
       else
-        _notify("Failed: " .. output, vim.log.levels.ERROR)
+        _notify("Failed:\n" .. output, vim.log.levels.ERROR)
       end
+    end)
+  else
+    jobs.task_done(string.sub(entry.id, 1, 8), function(ok, output)
+      if ok then
+        _notify("Completed: " .. entry.title)
+        M.refresh()
+      else
+        _notify("Failed:\n" .. output, vim.log.levels.ERROR)
+      end
+    end)
+  end
+end
+
+--- Delete the task or checklist item on the current buffer line.
+function M.delete_current_line()
+  local entry = _task_at_cursor()
+  if not entry then
+    _notify("No task found on this line.", vim.log.levels.WARN)
+    return
+  end
+  if entry._is_item then
+    local item_title   = entry.item.title
+    local short_parent = string.sub(entry.parent.id, 1, 8)
+    local item_id      = entry.item.id
+    vim.ui.input({
+      prompt = string.format("Delete item '%s'? (y/N) ", item_title),
+    }, function(answer)
+      if not answer or answer:lower() ~= "y" then return end
+      jobs.item_delete(short_parent, item_id, function(ok, output)
+        if ok then
+          _notify("Deleted item: " .. item_title)
+          M.refresh()
+        else
+          _notify("Failed:\n" .. output, vim.log.levels.ERROR)
+        end
+      end)
+    end)
+  else
+    vim.ui.input({
+      prompt = string.format("Delete '%s'? (y/N) ", entry.title),
+    }, function(answer)
+      if not answer or answer:lower() ~= "y" then return end
+      jobs.task_delete(string.sub(entry.id, 1, 8), function(ok, output)
+        if ok then
+          _notify("Deleted: " .. entry.title)
+          M.refresh()
+        else
+          _notify("Failed:\n" .. output, vim.log.levels.ERROR)
+        end
+      end)
+    end)
+  end
+end
+
+
+--- Return the window currently showing _task_buf, or nil.
+local function _ticktick_win()
+  if not _task_buf or not vim.api.nvim_buf_is_valid(_task_buf) then return nil end
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_buf(win) == _task_buf then return win end
+  end
+  return nil
+end
+
+--- Internal: prompt to rename a checklist item.
+---@param entry table  { _is_item=true, item=..., parent=... }
+function M._edit_item(entry)
+  local item   = entry.item
+  local parent = entry.parent
+  local prev_win = _ticktick_win()
+  vim.ui.input({ prompt = "Item title: ", default = item.title }, function(input)
+    if prev_win and vim.api.nvim_win_is_valid(prev_win) then
+      vim.api.nvim_set_current_win(prev_win)
+    end
+    if not input or input == "" or input == item.title then return end
+    local short_parent = string.sub(parent.id, 1, 8)
+    jobs.item_update(short_parent, item.id, input, function(ok, output)
+      if ok then
+        _notify("Updated item: " .. input)
+        M.refresh()
+      else
+        _notify("Update failed:\n" .. output, vim.log.levels.ERROR)
+      end
+    end)
+  end)
+end
+
+
+--- Internal: open the nui.nvim form for *task* and persist changes via CLI.
+---@param task table
+function M._open_edit_form(task)
+  local prev_win = _ticktick_win()
+  local function restore()
+    if prev_win and vim.api.nvim_win_is_valid(prev_win) then
+      vim.schedule(function() vim.api.nvim_set_current_win(prev_win) end)
+    end
+  end
+
+  form.open_edit(task, function(values)
+    if not values then restore(); return end   -- user cancelled
+
+    local short_id = string.sub(task.id, 1, 8)
+    local update_opts = {
+      title    = (values.title ~= "" and values.title ~= task.title) and values.title or nil,
+      priority = values.priority,
+      due      = values.due,
+      desc     = values.desc,
+    }
+    if values.due == "" then
+      update_opts.due      = nil
+      update_opts.clear_due = true
+    end
+
+    jobs.task_update(short_id, update_opts, function(ok, output)
+      restore()
+      if ok then
+        _notify("Updated: " .. (values.title ~= "" and values.title or task.title))
+        M.refresh()
+      else
+        _notify("Update failed:\n" .. output, vim.log.levels.ERROR)
+      end
+    end)
+  end)
+end
+
+--- Switch the active project context (updates config and refreshes buffer).
+function M.switch_project()
+  jobs.project_list(function(ok, output)
+    if not ok then
+      _notify("Could not fetch projects:\n" .. output, vim.log.levels.ERROR)
+      return
+    end
+    local ok2, projects = pcall(vim.json.decode, output)
+    if not ok2 or type(projects) ~= "table" then
+      _notify("Unexpected project list output", vim.log.levels.WARN)
+      return
+    end
+
+    picker.pick_project(projects, { prompt = "Switch project" }, function(p)
+      if not p then return end
+      M.config.default_project = p.name
+
+      if _task_buf and vim.api.nvim_buf_is_valid(_task_buf) then
+        local new_name = "Ticktick: " .. p.name
+        vim.api.nvim_buf_set_name(_task_buf, new_name)
+      end
+
+      _notify("Project: " .. p.name)
+      M.refresh()
     end)
   end)
 end
@@ -230,9 +468,21 @@ function M.sync()
       _notify("Sync complete.")
       M.refresh()
     else
-      _notify("Sync failed: " .. output, vim.log.levels.ERROR)
+      _notify("Sync failed:\n" .. output, vim.log.levels.ERROR)
     end
   end)
+end
+
+-- ── Statusline ────────────────────────────────────────────────────────────────
+
+--- Return a short statusline string showing the active project and task count.
+--- Usage in lualine:  { require("ticktick").statusline }
+---@return string
+function M.statusline()
+  local project = M.config.default_project or "All"
+  local count   = #_tasks
+  if count == 0 then return "" end
+  return string.format(" %s (%d)", project, count)
 end
 
 -- ── Health check ─────────────────────────────────────────────────────────────
@@ -242,8 +492,8 @@ function M.health()
     vim.health.ok("`" .. M.config.cli .. "` CLI found")
   else
     vim.health.error(
-      "`" .. M.config.cli .. "` CLI not found. Install with: pip install ticktick",
-      { "Ensure the binary is on your $PATH." }
+      "`" .. M.config.cli .. "` not found in PATH",
+      { "Install with: pip install ticktick" }
     )
   end
 end

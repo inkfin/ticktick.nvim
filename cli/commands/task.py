@@ -192,8 +192,15 @@ def list_tasks(
         all_tasks = [t for t in all_tasks if t.is_overdue]
 
     if json_out:
-        data = [t.model_dump(mode="json") for t in all_tasks]
-        sys.stdout.write(json.dumps(data, default=str) + "\n")
+        out = []
+        for t in all_tasks:
+            d = t.model_dump(mode="json")
+            # Replace UTC dueDate with local datetime so the plugin displays
+            # the same date the TickTick web UI shows (local timezone).
+            if t.due_local:
+                d["dueDate"] = t.due_local.strftime("%Y-%m-%dT%H:%M:%S")
+            out.append(d)
+        sys.stdout.write(json.dumps(out, default=str) + "\n")
     else:
         _print_task_table(all_tasks, show_project=(not project))
 
@@ -204,18 +211,30 @@ def add_task(
     project:  Optional[str] = typer.Option(None,  "--project", "-p", help="Project name or ID (default: Inbox)"),
     due:      Optional[str] = typer.Option(None,  "--due",     "-d", help="Due date, e.g. 'tomorrow', '2025-06-01'"),
     priority: Optional[str] = typer.Option(None,  "--priority","-P", help="none|low|med|high"),
-    content:  Optional[str] = typer.Option(None,  "--note",    "-n", help="Additional notes/description"),
+    content:  Optional[str] = typer.Option(None,  "--desc",    "-n", help="Details/description (web UI 'Details' field)"),
+    parent:   Optional[str] = typer.Option(None,  "--parent",        help="Parent task ID (full or 8-char prefix) to create a subtask"),
 ):
     """Create a new task."""
     cache.init()
     project_id = _resolve_project_id(project)
+
+    parent_id: str | None = None
+    if parent:
+        parent_id = _resolve_id(parent)
+        # Inherit the parent's project when not explicitly set
+        if not project_id:
+            parent_tasks = cache.get_tasks(include_completed=False)
+            parent_task = next((t for t in parent_tasks if t.id == parent_id), None)
+            if parent_task:
+                project_id = parent_task.projectId
 
     task = Task(
         title=title,
         projectId=project_id,
         dueDate=_parse_due(due) if due else None,
         priority=_PRIORITY_MAP.get((priority or "none").lower(), Priority.NONE),
-        desc=content,
+        content=content,
+        parentId=parent_id,
     )
 
     try:
@@ -367,6 +386,170 @@ def edit_task(
             updated = client.update_task(task)
         cache.upsert_task(updated)
         console.print(f"[green]✓[/green] Updated: [bold]{updated.title}[/bold]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("update")
+def update_task(
+    task_id:  str            = typer.Argument(...,              help="Task ID (full or 8-char prefix)"),
+    title:    Optional[str] = typer.Option(None,  "--title",   "-t", help="New title"),
+    priority: Optional[str] = typer.Option(None,  "--priority","-P", help="none|low|med|high"),
+    due:      Optional[str] = typer.Option(None,  "--due",     "-d", help="Due date, e.g. 'tomorrow', '2025-06-01', '' to clear"),
+    desc:     Optional[str] = typer.Option(None,  "--desc",    "-n", help="Details/description (web UI 'Details' field, replaces existing)"),
+    clear_due: bool         = typer.Option(False, "--clear-due",     help="Remove due date"),
+):
+    """Update task fields non-interactively (title, priority, due, notes)."""
+    cache.init()
+    full_id = _resolve_id(task_id)
+    tasks = cache.get_tasks(include_completed=False)
+    task = next((t for t in tasks if t.id == full_id), None)
+    if not task:
+        console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
+        raise typer.Exit(1)
+
+    changed = False
+    if title is not None:
+        task.title = title
+        changed = True
+    if priority is not None:
+        pri = _PRIORITY_MAP.get(priority.lower())
+        if pri is None:
+            console.print(f"[red]Unknown priority '{priority}'. Use: none|low|med|high[/red]")
+            raise typer.Exit(1)
+        task.priority = pri
+        changed = True
+    if clear_due:
+        task.dueDate = None
+        changed = True
+    elif due is not None:
+        task.dueDate = _parse_due(due) if due.strip() else None
+        changed = True
+    if desc is not None:
+        # TickTick uses `desc` for the details field on CHECKLIST tasks
+        # and `content` on TEXT/NOTE tasks.  Clear the other field so
+        # client.update_task (which uses exclude_none=True) doesn't send
+        # stale data for the field we're not writing.
+        if task.kind == "CHECKLIST":
+            task.desc = desc or None
+            task.content = None
+        else:
+            task.content = desc or None
+            task.desc = None
+        changed = True
+
+    if not changed:
+        console.print("[dim]Nothing to update.[/dim]")
+        return
+
+    try:
+        with make_client() as client:
+            updated = client.update_task(task)
+        cache.upsert_task(updated)
+        console.print(f"[green]✓[/green] Updated: [bold]{updated.title}[/bold]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("item-done")
+def item_done(
+    task_id: str = typer.Argument(..., help="Parent task ID (full or 8-char prefix)"),
+    item_id: str = typer.Argument(..., help="Checklist item ID"),
+):
+    """Mark a single checklist item as completed."""
+    cache.init()
+    full_id = _resolve_id(task_id)
+    tasks = cache.get_tasks(include_completed=False)
+    task = next((t for t in tasks if t.id == full_id), None)
+    if not task:
+        console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
+        raise typer.Exit(1)
+
+    item = next((i for i in task.items if i.id == item_id), None)
+    if not item:
+        console.print(f"[red]Item {item_id!r} not found on task {task_id!r}.[/red]")
+        raise typer.Exit(1)
+
+    item.status = 1
+    try:
+        with make_client() as client:
+            updated = client.update_task(task)
+        cache.upsert_task(updated)
+        console.print(f"[green]✓[/green] Completed item: [bold]{item.title}[/bold]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("item-update")
+def item_update(
+    task_id: str            = typer.Argument(..., help="Parent task ID (full or 8-char prefix)"),
+    item_id: str            = typer.Argument(..., help="Checklist item ID"),
+    title:   Optional[str] = typer.Option(None, "--title", "-t", help="New title for the item"),
+):
+    """Update a checklist item's title."""
+    cache.init()
+    full_id = _resolve_id(task_id)
+    tasks = cache.get_tasks(include_completed=False)
+    task = next((t for t in tasks if t.id == full_id), None)
+    if not task:
+        console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
+        raise typer.Exit(1)
+
+    item = next((i for i in task.items if i.id == item_id), None)
+    if not item:
+        console.print(f"[red]Item {item_id!r} not found on task {task_id!r}.[/red]")
+        raise typer.Exit(1)
+
+    if not title:
+        console.print("[dim]Nothing to update.[/dim]")
+        return
+
+    item.title = title
+    try:
+        with make_client() as client:
+            updated = client.update_task(task)
+        cache.upsert_task(updated)
+        console.print(f"[green]✓[/green] Updated item: [bold]{item.title}[/bold]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("item-delete")
+def item_delete(
+    task_id: str  = typer.Argument(..., help="Parent task ID (full or 8-char prefix)"),
+    item_id: str  = typer.Argument(..., help="Checklist item ID"),
+    yes:     bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
+):
+    """Remove a checklist item from its parent task."""
+    cache.init()
+    full_id = _resolve_id(task_id)
+    tasks = cache.get_tasks(include_completed=False)
+    task = next((t for t in tasks if t.id == full_id), None)
+    if not task:
+        console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
+        raise typer.Exit(1)
+
+    item = next((i for i in task.items if i.id == item_id), None)
+    if not item:
+        console.print(f"[red]Item {item_id!r} not found on task {task_id!r}.[/red]")
+        raise typer.Exit(1)
+
+    if not yes:
+        confirmed = typer.confirm(f"Delete item '{item.title}'?")
+        if not confirmed:
+            console.print("[dim]Aborted.[/dim]")
+            raise typer.Exit(0)
+
+    task.items = [i for i in task.items if i.id != item_id]
+    try:
+        with make_client() as client:
+            updated = client.update_task(task)
+        cache.upsert_task(updated)
+        console.print(f"[green]✓[/green] Deleted item: [bold]{item.title}[/bold]")
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1)
