@@ -7,6 +7,7 @@ Design:
 - projects and tasks stored as JSON blobs + key columns for fast filtering
 - last_sync timestamp per "scope" (e.g. per project or global)
 - all public methods are synchronous (CLI is sync; nvim calls via shell)
+- CacheSession context manager keeps one connection open for batch operations
 """
 
 from __future__ import annotations
@@ -73,6 +74,125 @@ def _connect() -> Generator[sqlite3.Connection, None, None]:
         raise
     finally:
         conn.close()
+
+
+# ── CacheSession — holds one connection open for batch operations ─────────────
+
+
+class CacheSession:
+    """Context manager that keeps a single SQLite connection open.
+
+    Use for bulk operations (sync) to avoid per-call connection overhead.
+
+    Usage::
+
+        with CacheSession() as session:
+            session.upsert_projects(projects)
+            session.upsert_tasks(tasks)
+            session.remove_stale_projects(known_ids)
+            session.remove_stale_tasks(known_ids)
+            session.mark_synced()
+    """
+
+    def __init__(self) -> None:
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> "CacheSession":
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(_DB_FILE)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(_SCHEMA)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._conn:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+            self._conn.close()
+            self._conn = None
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        assert self._conn is not None, "CacheSession not entered"
+        return self._conn
+
+    def upsert_projects(self, projects: list[Project]) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO projects (id, name, closed, kind, data)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name   = excluded.name,
+                closed = excluded.closed,
+                kind   = excluded.kind,
+                data   = excluded.data
+            """,
+            [
+                (p.id, p.name, int(p.closed), p.kind, p.model_dump_json())
+                for p in projects
+            ],
+        )
+
+    def upsert_tasks(self, tasks: list[Task]) -> None:
+        self.conn.executemany(
+            """
+            INSERT INTO tasks (id, project_id, title, status, priority, due_date, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                title      = excluded.title,
+                status     = excluded.status,
+                priority   = excluded.priority,
+                due_date   = excluded.due_date,
+                data       = excluded.data
+            """,
+            [
+                (
+                    t.id,
+                    t.projectId,
+                    t.title,
+                    int(t.status),
+                    int(t.priority),
+                    t.dueDate.isoformat() if t.dueDate else None,
+                    t.model_dump_json(),
+                )
+                for t in tasks
+            ],
+        )
+
+    def remove_stale_projects(self, known_ids: set[str]) -> int:
+        """Delete cached projects not in *known_ids*. Returns count deleted."""
+        if not known_ids:
+            return 0
+        placeholders = ",".join("?" for _ in known_ids)
+        cursor = self.conn.execute(
+            f"DELETE FROM projects WHERE id NOT IN ({placeholders})",
+            list(known_ids),
+        )
+        return cursor.rowcount
+
+    def remove_stale_tasks(self, known_ids: set[str]) -> int:
+        """Delete cached tasks not in *known_ids*. Returns count deleted."""
+        if not known_ids:
+            return 0
+        placeholders = ",".join("?" for _ in known_ids)
+        cursor = self.conn.execute(
+            f"DELETE FROM tasks WHERE id NOT IN ({placeholders})",
+            list(known_ids),
+        )
+        return cursor.rowcount
+
+    def mark_synced(self, scope: str = "global") -> None:
+        self.conn.execute(
+            """
+            INSERT INTO sync_log (scope, synced_at) VALUES (?, ?)
+            ON CONFLICT(scope) DO UPDATE SET synced_at = excluded.synced_at
+            """,
+            (scope, time.time()),
+        )
 
 
 # ── Init ──────────────────────────────────────────────────────────────────────
@@ -156,6 +276,13 @@ def get_project_by_id(project_id: str) -> Project | None:
             "SELECT data FROM projects WHERE id = ?", (project_id,)
         ).fetchone()
     return Project(**json.loads(row["data"])) if row else None
+
+
+def delete_project(project_id: str) -> None:
+    """Remove a project and all its tasks from the cache."""
+    with _connect() as conn:
+        conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
 
 
 # ── Tasks ─────────────────────────────────────────────────────────────────────
@@ -253,6 +380,32 @@ def resolve_short_id(short_id: str) -> str | None:
 def delete_task(task_id: str) -> None:
     with _connect() as conn:
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+
+
+def remove_stale_projects(known_ids: set[str]) -> int:
+    """Delete cached projects whose IDs are not in *known_ids*. Returns count deleted."""
+    if not known_ids:
+        return 0
+    with _connect() as conn:
+        placeholders = ",".join("?" for _ in known_ids)
+        cursor = conn.execute(
+            f"DELETE FROM projects WHERE id NOT IN ({placeholders})",
+            list(known_ids),
+        )
+        return cursor.rowcount
+
+
+def remove_stale_tasks(known_ids: set[str]) -> int:
+    """Delete cached tasks whose IDs are not in *known_ids*. Returns count deleted."""
+    if not known_ids:
+        return 0
+    with _connect() as conn:
+        placeholders = ",".join("?" for _ in known_ids)
+        cursor = conn.execute(
+            f"DELETE FROM tasks WHERE id NOT IN ({placeholders})",
+            list(known_ids),
+        )
+        return cursor.rowcount
 
 
 # ── Sync log ──────────────────────────────────────────────────────────────────

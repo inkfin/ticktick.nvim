@@ -35,6 +35,7 @@ local buf       = require("ticktick.buf")
 local highlight = require("ticktick.highlight")
 local picker    = require("ticktick.picker")
 local form      = require("ticktick.form")
+local log       = require("ticktick.log")
 
 ---@class TickTickConfig
 ---@field cli             string      Path to the `ticktick` binary
@@ -58,6 +59,15 @@ local _tasks = {}
 
 ---@type table[]  line_tasks parallel to rendered buffer lines (for highlights)
 local _line_tasks = {}
+
+---@type boolean  true while a refresh CLI call is in-flight
+local _refresh_pending = false
+
+---@type boolean  true when a new refresh was requested while one is running
+local _refresh_queued = false
+
+---@type string|nil  cached API mode ("ticktick" or "dida365")
+local _api_mode = nil
 
 -- ── Setup ─────────────────────────────────────────────────────────────────────
 
@@ -111,9 +121,9 @@ local function _show_detail(entry)
     -- Show item info inline (items have no dedicated API endpoint)
     local item   = entry.item
     local parent = entry.parent
-    local check  = (item.status ~= 0) and "✓" or "○"
+    local check  = (item.status ~= 0) and "done" or "active"
     local lines  = {
-      string.format("  %s  %s", check, item.title),
+      string.format("  %s  %s", check == "done" and "done" or "active", item.title),
       "",
       string.format("  Parent: %s", parent.title),
       string.format("  Item ID: %s", item.id),
@@ -182,14 +192,14 @@ local function _set_buf_keymaps(b)
     vim.keymap.set(mode, lhs, fn, vim.tbl_extend("force", o, { desc = desc }))
   end
 
-  -- <CR> → show details
+  -- <CR> -> show details
   km("n", "<CR>", function()
     local entry = _task_at_cursor()
     if entry then _show_detail(entry)
     else _notify("No task on this line.", vim.log.levels.WARN) end
   end, "TickTick: show details")
 
-  -- <Space> → complete
+  -- <Space> -> complete
   km("n", "<Space>", function() M.done_current_line()  end, "TickTick: complete task")
 
   km("n", "e", function()
@@ -234,24 +244,42 @@ function M.open()
 end
 
 --- Re-fetch task list from cache and re-render the buffer.
+--- Debounced: if a refresh is already in-flight, the new request is queued
+--- and a single trailing refresh runs after the current one completes.
 function M.refresh()
+  if _refresh_pending then
+    _refresh_queued = true
+    return
+  end
+
+  _refresh_pending = true
+  _refresh_queued = false
+
   local args = { "task", "list", "--json" }
   if M.config.default_project then
     vim.list_extend(args, { "--project", M.config.default_project })
   end
 
   jobs.run(args, function(ok, output)
-    if not ok then
+    _refresh_pending = false
+
+    if ok then
+      local ok2, decoded = pcall(vim.json.decode, output)
+      if ok2 and type(decoded) == "table" then
+        _tasks = decoded
+        _refresh_buf()
+      else
+        _notify("Unexpected output from ticktick", vim.log.levels.WARN)
+      end
+    else
       _notify("ticktick task list failed:\n" .. output, vim.log.levels.ERROR)
-      return
     end
-    local ok2, decoded = pcall(vim.json.decode, output)
-    if not ok2 or type(decoded) ~= "table" then
-      _notify("Unexpected output from ticktick", vim.log.levels.WARN)
-      return
+
+    -- If a refresh was requested while we were running, do one more
+    if _refresh_queued then
+      _refresh_queued = false
+      vim.schedule(function() M.refresh() end)
     end
-    _tasks = decoded
-    _refresh_buf()
   end)
 end
 
@@ -375,9 +403,33 @@ local function _ticktick_win()
   return nil
 end
 
--- ── Move ──────────────────────────────────────────────────────────────────────
+-- ── Mode detection ───────────────────────────────────────────────────────────
 
--- ── Move ──────────────────────────────────────────────────────────────────────
+--- Get the API mode ("ticktick" or "dida365") from the CLI, cached after first call.
+---@param callback fun(mode: string)
+local function _get_api_mode(callback)
+  if _api_mode then
+    callback(_api_mode)
+    return
+  end
+  -- Use the config command to query the mode
+  jobs.run({ "config" }, function(ok, output)
+    if ok then
+      -- Parse "Mode: ticktick" or "Mode: dida365" from output
+      local mode = output:match("Mode:%s+(%w+)")
+      if mode and (mode == "ticktick" or mode == "dida365") then
+        _api_mode = mode
+      else
+        _api_mode = "ticktick"  -- default fallback
+      end
+    else
+      _api_mode = "ticktick"
+    end
+    callback(_api_mode)
+  end)
+end
+
+-- ── Move & Browser ───────────────────────────────────────────────────────────
 
 --- Open the task under cursor in the TickTick web UI.
 function M.open_in_browser()
@@ -387,14 +439,20 @@ function M.open_in_browser()
     return
   end
   local task = entry._is_item and entry.parent or entry
-  local url = string.format(
-    "https://ticktick.com/webapp/#p/%s/tasks/%s",
-    task.projectId, task.id
-  )
-  local ok, err = pcall(vim.ui.open, url)
-  if not ok then
-    _notify("Could not open browser: " .. tostring(err), vim.log.levels.ERROR)
-  end
+
+  _get_api_mode(function(mode)
+    local domain = (mode == "dida365") and "dida365.com" or "ticktick.com"
+    local url = string.format(
+      "https://%s/webapp/#p/%s/tasks/%s",
+      domain, task.projectId, task.id
+    )
+    vim.schedule(function()
+      local ok, err = pcall(vim.ui.open, url)
+      if not ok then
+        _notify("Could not open browser: " .. tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end)
 end
 
 --- Move the task on the current line to a different project.
@@ -544,14 +602,48 @@ end
 -- ── Health check ─────────────────────────────────────────────────────────────
 
 function M.health()
-  if vim.fn.executable(M.config.cli) == 1 then
-    vim.health.ok("`" .. M.config.cli .. "` CLI found")
+  local cli = M.config.cli
+
+  -- 1. Check CLI binary exists
+  if vim.fn.executable(cli) == 1 then
+    vim.health.ok("`" .. cli .. "` CLI found in PATH")
   else
     vim.health.error(
-      "`" .. M.config.cli .. "` not found in PATH",
+      "`" .. cli .. "` not found in PATH",
       { "Install with: pip install ticktick" }
     )
+    return  -- can't check further without the CLI
   end
+
+  -- 2. Check auth status (sync call — health checks are allowed to block)
+  local auth_result = vim.system({ cli, "auth", "status" }, { text = true }):wait()
+  if auth_result.code == 0 then
+    vim.health.ok("Authenticated")
+  else
+    vim.health.warn(
+      "Not authenticated or token expired",
+      { "Run: ticktick auth login" }
+    )
+  end
+
+  -- 3. Check last sync time
+  local config_result = vim.system({ cli, "config" }, { text = true }):wait()
+  if config_result.code == 0 and config_result.stdout then
+    local last_sync = config_result.stdout:match("Last sync:%s+(.+)")
+    if last_sync and not last_sync:match("never") then
+      vim.health.ok("Last sync: " .. vim.trim(last_sync))
+    else
+      vim.health.warn("Never synced", { "Run: ticktick sync" })
+    end
+
+    local mode = config_result.stdout:match("Mode:%s+(%w+)")
+    if mode then
+      vim.health.info("API mode: " .. mode)
+    end
+  end
+
+  -- 4. Log file location
+  vim.health.info("Log file: " .. log.path())
 end
 
 return M

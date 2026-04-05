@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
 
 from cli.main import app
-from ticktick.models import Priority, Project, Task, TaskStatus
+from ticktick.models import Priority, Project, Task
 
 runner = CliRunner()
 

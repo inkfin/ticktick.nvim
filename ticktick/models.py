@@ -28,6 +28,8 @@ class ChecklistItem(BaseModel):
     sortOrder: int = 0
     isAllDay: bool = False
     timeZone: str | None = None
+    startDate: datetime | None = None
+    completedTime: datetime | None = None
 
     model_config = {"extra": "ignore"}
 
@@ -44,17 +46,22 @@ class Task(BaseModel):
     startDate: datetime | None = None
     timeZone: str | None = None
     isAllDay: bool = False
-    kind: str | None = None          # "TEXT" | "NOTE" | "CHECKLIST"
+    kind: str = "TEXT"              # "TEXT" | "NOTE" | "CHECKLIST"
     tags: list[str] = Field(default_factory=list)
     items: list[ChecklistItem] = Field(default_factory=list)
     parentId: str | None = None
     childIds: list[str] = Field(default_factory=list)
     createdTime: datetime | None = None
     modifiedTime: datetime | None = None
+    completedTime: datetime | None = None
+    sortOrder: int = 0
+    etag: str | None = None
+    repeatFlag: str | None = None   # RRULE string, e.g. "RRULE:FREQ=DAILY;INTERVAL=1"
+    reminders: list[str] = Field(default_factory=list)  # e.g. ["TRIGGER:P0DT9H0M0S"]
 
     model_config = {"extra": "ignore"}
 
-    @field_serializer("dueDate", "startDate", "createdTime", "modifiedTime")
+    @field_serializer("dueDate", "startDate", "createdTime", "modifiedTime", "completedTime")
     def _serialize_dt(self, dt: datetime | None) -> str | None:
         """Always serialize datetimes as UTC with +0000 offset.
 
@@ -105,6 +112,9 @@ class Project(BaseModel):
     closed: bool = False
     kind: str = "TASK"  # "TASK" | "NOTE"
     sortOrder: int = 0
+    groupId: str | None = None
+    viewMode: str | None = None     # "list" | "kanban" | "timeline"
+    permission: str | None = None   # "read" | "write" | "comment"
 
     model_config = {"extra": "ignore"}
 

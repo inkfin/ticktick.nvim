@@ -16,9 +16,9 @@ from datetime import datetime
 from typing import Optional
 
 import typer
+from rich import box
 from rich.console import Console
 from rich.table import Table
-from rich import box
 
 from cli.utils import make_client
 from ticktick import cache
@@ -163,11 +163,25 @@ def list_tasks(
     if live:
         try:
             with make_client() as client:
-                api_projects = client.get_projects()
-                all_tasks: list[Task] = []
-                for p in api_projects:
-                    _, tasks = client.get_project_with_tasks(p.id)
-                    all_tasks.extend(tasks)
+                if project:
+                    # Resolve project for --live mode
+                    cache.init()
+                    pid = _resolve_project_id(project)
+                    if pid:
+                        _, all_tasks = client.get_project_with_tasks(pid)
+                    else:
+                        # No project found — fetch everything
+                        api_projects = client.get_projects()
+                        all_tasks: list[Task] = []
+                        for p in api_projects:
+                            _, tasks = client.get_project_with_tasks(p.id)
+                            all_tasks.extend(tasks)
+                else:
+                    api_projects = client.get_projects()
+                    all_tasks: list[Task] = []
+                    for p in api_projects:
+                        _, tasks = client.get_project_with_tasks(p.id)
+                        all_tasks.extend(tasks)
         except Exception as e:
             console.print(f"[red]{e}[/red]")
             raise typer.Exit(1)
@@ -184,10 +198,10 @@ def list_tasks(
             raise typer.Exit(1)
         all_tasks = [t for t in all_tasks if t.priority == pri]
 
-    # Filter by due
+    # Filter by due — use due_local for correct timezone comparison
     if due == "today":
         today = datetime.now().date()
-        all_tasks = [t for t in all_tasks if t.dueDate and t.dueDate.date() == today]
+        all_tasks = [t for t in all_tasks if t.due_local and t.due_local.date() == today]
     elif due == "overdue":
         all_tasks = [t for t in all_tasks if t.is_overdue]
 
@@ -298,6 +312,10 @@ def show_task(
         console.print(f"  Start:    {task.start_local.strftime('%Y-%m-%d %H:%M %Z')}")
     if task.tags:
         console.print(f"  Tags:     {', '.join(task.tags)}")
+    if task.repeatFlag:
+        console.print(f"  Repeat:   {task.repeatFlag}")
+    if task.etag:
+        console.print(f"  ETag:     [dim]{task.etag}[/dim]")
     if task.desc:
         console.print(f"\n  [dim]{task.desc}[/dim]")
     if task.content:
@@ -599,3 +617,115 @@ def delete_task(
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1)
+
+
+# ── New filter / completed commands ───────────────────────────────────────────
+
+
+@app.command("filter")
+def filter_tasks(
+    project:  Optional[str]  = typer.Option(None,  "--project",  "-p", help="Filter by project name or ID"),
+    priority: Optional[str]  = typer.Option(None,  "--priority", "-P", help="Filter: none|low|med|high (repeatable via comma)"),
+    tag:      Optional[str]  = typer.Option(None,  "--tag",      "-T", help="Filter by tag (comma-separated for multiple)"),
+    status:   Optional[str]  = typer.Option(None,  "--status",   "-s", help="Filter: active|completed (default: active)"),
+    start:    Optional[str]  = typer.Option(None,  "--start",          help="Start date (inclusive), e.g. '2025-01-01'"),
+    end:      Optional[str]  = typer.Option(None,  "--end",            help="End date (inclusive), e.g. '2025-12-31'"),
+    json_out: bool           = typer.Option(False, "--json",           help="Output raw JSON array"),
+):
+    """Query tasks using the TickTick filter API (hits API directly)."""
+    cache.init()
+
+    # Resolve project
+    project_ids: list[str] | None = None
+    if project:
+        pid = _resolve_project_id(project)
+        if pid:
+            project_ids = [pid]
+
+    # Resolve priority list
+    pri_list: list[int] | None = None
+    if priority:
+        pri_list = []
+        for p in priority.split(","):
+            mapped = _PRIORITY_MAP.get(p.strip().lower())
+            if mapped is None:
+                console.print(f"[red]Unknown priority '{p.strip()}'. Use: none|low|med|high[/red]")
+                raise typer.Exit(1)
+            pri_list.append(int(mapped))
+
+    # Resolve tags
+    tag_list: list[str] | None = None
+    if tag:
+        tag_list = [t.strip() for t in tag.split(",") if t.strip()]
+
+    # Resolve status
+    status_list: list[int] | None = None
+    if status:
+        status_map = {"active": 0, "completed": 2}
+        status_list = []
+        for s in status.split(","):
+            mapped = status_map.get(s.strip().lower())
+            if mapped is None:
+                console.print(f"[red]Unknown status '{s.strip()}'. Use: active|completed[/red]")
+                raise typer.Exit(1)
+            status_list.append(mapped)
+
+    start_dt = _parse_due(start) if start else None
+    end_dt = _parse_due(end) if end else None
+
+    try:
+        with make_client() as client:
+            tasks = client.filter_tasks(
+                project_ids=project_ids,
+                start_date=start_dt,
+                end_date=end_dt,
+                priority=pri_list,
+                tags=tag_list,
+                status=status_list,
+            )
+    except Exception as e:
+        console.print(f"[red]Filter failed: {e}[/red]")
+        raise typer.Exit(1)
+
+    if json_out:
+        out = [t.model_dump(mode="json") for t in tasks]
+        sys.stdout.write(json.dumps(out, default=str) + "\n")
+    else:
+        _print_task_table(tasks, show_project=True)
+
+
+@app.command("completed")
+def completed_tasks(
+    project:  Optional[str] = typer.Option(None,  "--project", "-p", help="Filter by project name or ID"),
+    start:    Optional[str] = typer.Option(None,  "--start",         help="Start date (inclusive), e.g. '2025-01-01'"),
+    end:      Optional[str] = typer.Option(None,  "--end",           help="End date (inclusive), e.g. '2025-12-31'"),
+    json_out: bool          = typer.Option(False, "--json",          help="Output raw JSON array"),
+):
+    """List completed tasks within a date range (hits API directly)."""
+    cache.init()
+
+    project_ids: list[str] | None = None
+    if project:
+        pid = _resolve_project_id(project)
+        if pid:
+            project_ids = [pid]
+
+    start_dt = _parse_due(start) if start else None
+    end_dt = _parse_due(end) if end else None
+
+    try:
+        with make_client() as client:
+            tasks = client.list_completed_tasks(
+                project_ids=project_ids,
+                start_date=start_dt,
+                end_date=end_dt,
+            )
+    except Exception as e:
+        console.print(f"[red]Failed: {e}[/red]")
+        raise typer.Exit(1)
+
+    if json_out:
+        out = [t.model_dump(mode="json") for t in tasks]
+        sys.stdout.write(json.dumps(out, default=str) + "\n")
+    else:
+        _print_task_table(tasks, show_project=True)

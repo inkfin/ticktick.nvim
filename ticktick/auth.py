@@ -87,6 +87,10 @@ class _CallbackHandler(BaseHTTPRequestHandler):
 
 def _wait_for_code(timeout: int = 120) -> str:
     """Start local server and block until the OAuth code arrives."""
+    # Reset class-level state to avoid stale data from a prior call
+    _CallbackHandler.code = None
+    _CallbackHandler.error = None
+
     server = HTTPServer(("127.0.0.1", 8080), _CallbackHandler)
     server.timeout = timeout
 
@@ -151,15 +155,25 @@ def _exchange_code(client_id: str, client_secret: str, code: str) -> dict:
 def refresh(client_id: str, client_secret: str, refresh_token: str) -> dict:
     """Exchange a refresh token for new tokens and persist them."""
     credentials = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
-    resp = httpx.post(
-        get_urls()["token_url"],
-        headers={"Authorization": f"Basic {credentials}"},
-        data={
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    resp.raise_for_status()
+    try:
+        resp = httpx.post(
+            get_urls()["token_url"],
+            headers={"Authorization": f"Basic {credentials}"},
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            },
+        )
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        raise TickTickAuthError(
+            f"Token refresh failed (HTTP {e.response.status_code}). "
+            "Run `ticktick auth login` to re-authenticate."
+        ) from e
+    except httpx.HTTPError as e:
+        raise TickTickAuthError(
+            f"Token refresh request failed: {e}. Check your network connection."
+        ) from e
     tokens = resp.json()
     tokens["fetched_at"] = time.time()
     _save_tokens(tokens)

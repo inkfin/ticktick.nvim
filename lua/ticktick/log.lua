@@ -1,6 +1,6 @@
 --- ticktick.log — simple append-only operation log.
 ---
---- Log file location:  <plugin_dir>/ticktick.log
+--- Log file location:  vim.fn.stdpath("data") .. "/ticktick.log"
 --- Each line is:  [ISO-datetime]  LEVEL  message
 ---
 --- Usage:
@@ -10,10 +10,8 @@
 
 local M = {}
 
--- Resolve the plugin root: two levels up from this file (lua/ticktick/log.lua)
-local _src  = debug.getinfo(1, "S").source:sub(2)          -- strip leading "@"
-local _root = vim.fn.fnamemodify(_src, ":h:h:h")           -- lua/ticktick → lua → plugin root
-local _path = _root .. "/ticktick.log"
+-- Use XDG-compliant data directory (writable even for read-only plugin installs)
+local _path = vim.fn.stdpath("data") .. "/ticktick.log"
 
 ---@param level  string   "INFO" | "WARN" | "ERROR"
 ---@param op     string   operation name, e.g. "task_add"

@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import time
-from unittest.mock import patch
 
 import pytest
 import respx
 from httpx import Response
 
 from ticktick.client import TickTickClient, TickTickAPIError
-from ticktick.models import Project, Task
+from ticktick.models import Project
 
 
 FAKE_TOKEN = "test_token_abc"
