@@ -393,14 +393,15 @@ def edit_task(
 
 @app.command("update")
 def update_task(
-    task_id:  str            = typer.Argument(...,              help="Task ID (full or 8-char prefix)"),
-    title:    Optional[str] = typer.Option(None,  "--title",   "-t", help="New title"),
-    priority: Optional[str] = typer.Option(None,  "--priority","-P", help="none|low|med|high"),
-    due:      Optional[str] = typer.Option(None,  "--due",     "-d", help="Due date, e.g. 'tomorrow', '2025-06-01', '' to clear"),
-    desc:     Optional[str] = typer.Option(None,  "--desc",    "-n", help="Details/description (web UI 'Details' field, replaces existing)"),
-    clear_due: bool         = typer.Option(False, "--clear-due",     help="Remove due date"),
+    task_id:      str            = typer.Argument(...,                   help="Task ID (full or 8-char prefix)"),
+    title:        Optional[str] = typer.Option(None,  "--title",   "-t", help="New title"),
+    priority:     Optional[str] = typer.Option(None,  "--priority","-P", help="none|low|med|high"),
+    due:          Optional[str] = typer.Option(None,  "--due",     "-d", help="Due date, e.g. 'tomorrow', '2025-06-01', '' to clear"),
+    desc:         Optional[str] = typer.Option(None,  "--desc",    "-n", help="Details/description (web UI 'Details' field, replaces existing)"),
+    clear_due:    bool          = typer.Option(False, "--clear-due",      help="Remove due date"),
+    move_project: Optional[str] = typer.Option(None,  "--move-project",  help="Move task to a different project (name or ID)"),
 ):
-    """Update task fields non-interactively (title, priority, due, notes)."""
+    """Update task fields non-interactively (title, priority, due, notes, move)."""
     cache.init()
     full_id = _resolve_id(task_id)
     tasks = cache.get_tasks(include_completed=False)
@@ -409,7 +410,9 @@ def update_task(
         console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
         raise typer.Exit(1)
 
-    changed = False
+    original_project_id = task.projectId
+    changed = False  # tracks only regular field changes (title/priority/due/desc)
+
     if title is not None:
         task.title = title
         changed = True
@@ -427,10 +430,6 @@ def update_task(
         task.dueDate = _parse_due(due) if due.strip() else None
         changed = True
     if desc is not None:
-        # TickTick uses `desc` for the details field on CHECKLIST tasks
-        # and `content` on TEXT/NOTE tasks.  Clear the other field so
-        # client.update_task (which uses exclude_none=True) doesn't send
-        # stale data for the field we're not writing.
         if task.kind == "CHECKLIST":
             task.desc = desc or None
             task.content = None
@@ -439,15 +438,32 @@ def update_task(
             task.desc = None
         changed = True
 
-    if not changed:
+    # Resolve move target up front
+    new_project_id: str | None = None
+    if move_project is not None:
+        new_project_id = _resolve_project_id(move_project)
+        if not new_project_id:
+            console.print(f"[red]Project '{move_project}' not found in cache.[/red]")
+            raise typer.Exit(1)
+
+    if not changed and new_project_id is None:
         console.print("[dim]Nothing to update.[/dim]")
         return
 
     try:
         with make_client() as client:
-            updated = client.update_task(task)
-        cache.upsert_task(updated)
-        console.print(f"[green]✓[/green] Updated: [bold]{updated.title}[/bold]")
+            # 1. Regular field updates (title / priority / due / desc)
+            if changed:
+                task = client.update_task(task)
+
+            # 2. Project move — requires the dedicated /task/move endpoint;
+            #    simply changing projectId in an update call is silently ignored.
+            if new_project_id:
+                client.move_task(task.id, original_project_id, new_project_id)
+                task.projectId = new_project_id
+
+        cache.upsert_task(task)
+        console.print(f"[green]✓[/green] Updated: [bold]{task.title}[/bold]")
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1)

@@ -88,6 +88,14 @@ class TickTickClient:
         data = self._request("POST", f"/task/{task.id}", json=task.model_dump(mode="json", exclude_none=True))
         return Task(**data)
 
+    def move_task(self, task_id: str, from_project_id: str, to_project_id: str) -> None:
+        """Move one task to a different project via the dedicated /task/move endpoint."""
+        self._request("POST", "/task/move", json=[{
+            "taskId":        task_id,
+            "fromProjectId": from_project_id,
+            "toProjectId":   to_project_id,
+        }])
+
     def complete_task(self, project_id: str, task_id: str) -> None:
         self._request("POST", f"/project/{project_id}/task/{task_id}/complete")
 

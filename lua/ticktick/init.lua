@@ -18,6 +18,8 @@
 ---   a       add a new task
 ---   A       add a subtask under the task on the current line
 ---   dd      delete task on current line
+---   m       move task to a different project (opens project picker)
+---   o       open task in TickTick web UI
 ---   r       refresh (re-fetch from cache)
 ---   s       sync (pull latest data from API)
 ---   p       switch project context
@@ -209,6 +211,8 @@ local function _set_buf_keymaps(b)
   end, "TickTick: add subtask")
 
   km("n", "dd",   function() M.delete_current_line() end, "TickTick: delete task")
+  km("n", "m",    function() M.move_current_line()   end, "TickTick: move task")
+  km("n", "o",    function() M.open_in_browser()     end, "TickTick: open in browser")
   km("n", "r",    function() M.refresh()             end, "TickTick: refresh")
   km("n", "s",    function() M.sync()                end, "TickTick: sync")
   km("n", "p",    function() M.switch_project()      end, "TickTick: switch project")
@@ -369,6 +373,58 @@ local function _ticktick_win()
     if vim.api.nvim_win_get_buf(win) == _task_buf then return win end
   end
   return nil
+end
+
+-- ── Move ──────────────────────────────────────────────────────────────────────
+
+-- ── Move ──────────────────────────────────────────────────────────────────────
+
+--- Open the task under cursor in the TickTick web UI.
+function M.open_in_browser()
+  local entry = _task_at_cursor()
+  if not entry then
+    _notify("No task on this line.", vim.log.levels.WARN)
+    return
+  end
+  local task = entry._is_item and entry.parent or entry
+  local url = string.format(
+    "https://ticktick.com/webapp/#p/%s/tasks/%s",
+    task.projectId, task.id
+  )
+  local ok, err = pcall(vim.ui.open, url)
+  if not ok then
+    _notify("Could not open browser: " .. tostring(err), vim.log.levels.ERROR)
+  end
+end
+
+--- Move the task on the current line to a different project.
+function M.move_current_line()
+  local entry = _task_at_cursor()
+  if not entry then
+    _notify("No task on this line.", vim.log.levels.WARN)
+    return
+  end
+  local task = entry._is_item and entry.parent or entry
+  local short_id = string.sub(task.id, 1, 8)
+
+  jobs.project_list(function(pok, output)
+    if not pok then _notify("Could not fetch projects:\n" .. output, vim.log.levels.ERROR); return end
+    local ok2, projects = pcall(vim.json.decode, output)
+    if not ok2 or type(projects) ~= "table" then
+      _notify("Unexpected project list output", vim.log.levels.WARN); return
+    end
+    picker.pick_project(projects, { prompt = "Move to project" }, function(p)
+      if not p then return end
+      jobs.task_move(short_id, { project = p.name }, function(mok, mout)
+        if mok then
+          _notify("Moved to project: " .. p.name)
+          M.refresh()
+        else
+          _notify("Move failed:\n" .. mout, vim.log.levels.ERROR)
+        end
+      end)
+    end)
+  end)
 end
 
 --- Internal: prompt to rename a checklist item.

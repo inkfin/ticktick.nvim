@@ -133,6 +133,18 @@ function M.task_update(task_id, opts, on_done)
   M.run(args, on_done)
 end
 
+--- Move a task to a different project via `ticktick task update --move-project`.
+---@param task_id   string
+---@param opts      table  Key: project (string — project name or ID)
+---@param on_done   fun(ok: boolean, output: string)
+function M.task_move(task_id, opts, on_done)
+  opts = opts or {}
+  log.info("task_move", task_id, opts)
+  local args = { "task", "update", task_id }
+  if opts.project then vim.list_extend(args, { "--move-project", opts.project }) end
+  M.run(args, on_done)
+end
+
 --- Fetch project list as JSON (`ticktick project list --json`).
 ---@param on_done   fun(ok: boolean, json_str: string)
 function M.project_list(on_done)
