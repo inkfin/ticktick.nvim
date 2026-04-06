@@ -267,6 +267,7 @@ end
 ---@return table[]  filtered subset of _tasks
 _filtered_tasks = function()
   local result = _tasks
+
   if _active_tag and _active_tag ~= "" then
     local filtered = {}
     for _, t in ipairs(result) do
@@ -275,12 +276,13 @@ _filtered_tasks = function()
           if tag == _active_tag then
             table.insert(filtered, t)
             break
+          end
         end
       end
     end
-  end
     result = filtered
   end
+
   if _filter_text ~= "" then
     local needle = _filter_text:lower()
     local filtered = {}
@@ -288,58 +290,55 @@ _filtered_tasks = function()
       local haystack = (t.title or ""):lower()
       if t.tags and type(t.tags) == "table" then
         haystack = haystack .. " " .. table.concat(t.tags, " "):lower()
-    end
+      end
       if haystack:find(needle, 1, true) then
         table.insert(filtered, t)
+      end
     end
-  end
     result = filtered
   end
 
   -- Apply sort
-  if _sort_mode == "none" then return result end
-  if #result <= 1 then return result end
-  
-  -- Shallow copy so we don't reorder _tasks itself
+  if _sort_mode == "none" or #result <= 1 then return result end
+
   local sorted = {}
   for _, t in ipairs(result) do table.insert(sorted, t) end
 
   if _sort_mode == "priority" then
-      table.sort(sorted, function(a, b)
-        return (a.priority or 0) > (b.priority or 0)
+    table.sort(sorted, function(a, b)
+      return (a.priority or 0) > (b.priority or 0)
     end)
   elseif _sort_mode == "due_asc" then
-      table.sort(sorted, function(a, b)
-        local da = a.dueDate or ""
-        local db = b.dueDate or ""
-        if da == "" and db == "" then return false end
-        if da == "" then return false end  -- no due → end
-        if db == "" then return true end
-        return da < db
+    table.sort(sorted, function(a, b)
+      local da = a.dueDate or ""
+      local db = b.dueDate or ""
+      if da == "" and db == "" then return false end
+      if da == "" then return false end
+      if db == "" then return true end
+      return da < db
     end)
   elseif _sort_mode == "due_desc" then
-      table.sort(sorted, function(a, b)
-        local da = a.dueDate or ""
-        local db = b.dueDate or ""
-        if da == "" and db == "" then return false end
-        if da == "" then return false end
-        if db == "" then return true end
-        return da > db
+    table.sort(sorted, function(a, b)
+      local da = a.dueDate or ""
+      local db = b.dueDate or ""
+      if da == "" and db == "" then return false end
+      if da == "" then return false end
+      if db == "" then return true end
+      return da > db
     end)
   elseif _sort_mode == "title" then
-      table.sort(sorted, function(a, b)
-        return (a.title or ""):lower() < (b.title or ""):lower()
+    table.sort(sorted, function(a, b)
+      return (a.title or ""):lower() < (b.title or ""):lower()
     end)
   elseif _sort_mode == "created" then
-      table.sort(sorted, function(a, b)
-        local ca = a.createdTime or ""
-        local cb = b.createdTime or ""
-        if ca == "" and cb == "" then return false end
-        if ca == "" then return false end
-        if cb == "" then return true end
-        return ca > cb  -- newest first
+    table.sort(sorted, function(a, b)
+      local ca = a.createdTime or ""
+      local cb = b.createdTime or ""
+      if ca == "" and cb == "" then return false end
+      if ca == "" then return false end
+      if cb == "" then return true end
+      return ca > cb
     end)
-  end
   end
 
   return sorted
@@ -793,18 +792,23 @@ end
 
 -- ── Public API ────────────────────────────────────────────────────────────────
 
---- Close the panel and clean up all state.
-function M.close()
-  _close_filter_bar(true)  -- skip hints — we're tearing down
+--- Reset all panel state (shared by close() and BufWipeout).
+local function _teardown()
+  _close_filter_bar(true)
   _hide_hints()
   _filter_text = ""
   _active_tag = nil
   _sort_mode = "none"
+  _task_buf = nil
+end
+
+--- Close the panel and clean up all state.
+function M.close()
+  _teardown()
   if _panel then
     _panel:unmount()
     _panel = nil
   end
-  _task_buf = nil
 end
 
 --- Open (or focus) the task panel and populate it.
@@ -892,13 +896,8 @@ function M._open_panel()
 
   -- Clean up state when the panel is closed externally (e.g. :q)
   _panel:on("BufWipeout", function()
-    _close_filter_bar(true)  -- skip hints — buffer is being destroyed
-    _hide_hints()
-    _filter_text = ""
-    _active_tag = nil
-    _sort_mode = "none"
+    _teardown()
     _panel = nil
-    _task_buf = nil
   end)
 
   M.refresh()

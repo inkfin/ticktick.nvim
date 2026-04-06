@@ -71,63 +71,65 @@ function M.apply(bufnr, lines, line_tasks)
       -- Active checklist item — highlight checkbox
       vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickCheckbox", row, check_off_s - 1, check_off_s - 1 + #buf.ICON_CHECK_OFF)
     -- Completed tasks — ✓ icon present → dim the whole line
-    elseif line:find(buf.ICON_DONE, 1, true) then
-      local done_s = line:find(buf.ICON_DONE, 1, true)
-      vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickDone", row, 0, -1)
-      vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickIcon", row, done_s - 1, done_s - 1 + #buf.ICON_DONE)
     else
-      -- Active icon ○
-      local active_s = line:find(buf.ICON_ACTIVE, 1, true)
-      if active_s then
-        vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickIcon", row, active_s - 1, active_s - 1 + #buf.ICON_ACTIVE)
-      end
-
-      -- Priority: !!! (high), !! (med), ! (low)
-      -- Match longest first to avoid !!! matching as ! + !!
-      local pri_s, pri_e = line:find("!!!", 1, true)
-      if pri_s then
-        vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityHigh", row, pri_s - 1, pri_e)
+      local done_s = line:find(buf.ICON_DONE, 1, true)
+      if done_s then
+        vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickDone", row, 0, -1)
+        vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickIcon", row, done_s - 1, done_s - 1 + #buf.ICON_DONE)
       else
-        pri_s, pri_e = line:find("!!", 1, true)
+        -- Active icon ○
+        local active_s = line:find(buf.ICON_ACTIVE, 1, true)
+        if active_s then
+          vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickIcon", row, active_s - 1, active_s - 1 + #buf.ICON_ACTIVE)
+        end
+
+        -- Priority: !!! (high), !! (med), ! (low)
+        -- Match longest first to avoid !!! matching as ! + !!
+        local pri_s, pri_e = line:find("!!!", 1, true)
         if pri_s then
-          vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityMed", row, pri_s - 1, pri_e)
+          vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityHigh", row, pri_s - 1, pri_e)
         else
-          pri_s, pri_e = line:find("!", 1, true)
+          pri_s, pri_e = line:find("!!", 1, true)
           if pri_s then
-            vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityLow", row, pri_s - 1, pri_e)
+            vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityMed", row, pri_s - 1, pri_e)
+          else
+            pri_s, pri_e = line:find("!", 1, true)
+            if pri_s then
+              vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickPriorityLow", row, pri_s - 1, pri_e)
+            end
           end
         end
-      end
 
-      -- Due date @MM-DD or @YYYY-MM-DD — colour by urgency
-      local due_s, due_e, due_date = line:find("@(%d%d%d%d%-%d%d%-%d%d)")
-      if not due_s then
-        -- Short form @MM-DD → expand to full for comparison
-        local short_s, short_e, mm_dd = line:find("@(%d%d%-%d%d)")
-        if short_s and mm_dd then
-          due_s, due_e = short_s, short_e
-          due_date = cur_year .. "-" .. mm_dd
+        -- Due date @MM-DD or @YYYY-MM-DD — colour by urgency
+        local due_s, due_e, due_date = line:find("@(%d%d%d%d%-%d%d%-%d%d)")
+        if not due_s then
+          -- Short form @MM-DD → expand to full for comparison
+          local short_s, short_e, mm_dd = line:find("@(%d%d%-%d%d)")
+          if short_s and mm_dd then
+            due_s, due_e = short_s, short_e
+            due_date = cur_year .. "-" .. mm_dd
+          end
         end
-      end
-      if due_s and due_date then
-        local hl
-        if due_date < today then
-          hl = "TickTickOverdue"
-        elseif due_date == today then
-          hl = "TickTickToday"
+        if due_s and due_date then
+          local hl
+          if due_date < today then
+            hl = "TickTickOverdue"
+          elseif due_date == today then
+            hl = "TickTickToday"
+          end
+          if hl then
+            vim.api.nvim_buf_add_highlight(bufnr, M.ns, hl, row, due_s - 1, due_e)
+          end
         end
-        if hl then
-          vim.api.nvim_buf_add_highlight(bufnr, M.ns, hl, row, due_s - 1, due_e)
-        end
-      end
 
-      -- Tags #tagname
-      local search_start = 1
-      while true do
-        local tag_s, tag_e = line:find("#%w+", search_start)
-        if not tag_s then break end
-        vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickTag", row, tag_s - 1, tag_e)
-        search_start = tag_e + 1
+        -- Tags #tagname
+        local search_start = 1
+        while true do
+          local tag_s, tag_e = line:find("#%w+", search_start)
+          if not tag_s then break end
+          vim.api.nvim_buf_add_highlight(bufnr, M.ns, "TickTickTag", row, tag_s - 1, tag_e)
+          search_start = tag_e + 1
+        end
       end
     end
   end
