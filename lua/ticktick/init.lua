@@ -100,6 +100,9 @@ local _hint_buf = nil
 ---@type string  active sort mode key
 local _sort_mode = "none"
 
+---@type table|nil  cached tag list (invalidated on refresh)
+local _tag_cache = nil
+
 --- Sort options: key → { label, comparator }
 --- Comparator returns true when a should come before b.
 local _SORT_OPTIONS = {
@@ -138,7 +141,7 @@ local function _ensure_noice_route()
         filter = { event = "notify", find = "Ticktick:" },
         view   = "mini",
       }, 1)
-    end)
+  end)
   end
 end
 
@@ -215,10 +218,10 @@ local _filtered_tasks
 --- Normal:       ☰ ProjectName (count)
 --- Filtered:     ☰ ProjectName / #tagname (filtered/total)
 --- Sorted:       ☰ ProjectName ↕priority (count)
-local function _title()
+local function _title(visible_tasks)
   local project = M.config.default_project or "All"
   local total = #_tasks
-  local filtered = #_filtered_tasks()
+  local filtered = visible_tasks and #visible_tasks or #_filtered_tasks()
 
   local parts = {}
   if _active_tag then
@@ -272,10 +275,10 @@ _filtered_tasks = function()
           if tag == _active_tag then
             table.insert(filtered, t)
             break
-          end
         end
       end
     end
+  end
     result = filtered
   end
   if _filter_text ~= "" then
@@ -285,25 +288,27 @@ _filtered_tasks = function()
       local haystack = (t.title or ""):lower()
       if t.tags and type(t.tags) == "table" then
         haystack = haystack .. " " .. table.concat(t.tags, " "):lower()
-      end
+    end
       if haystack:find(needle, 1, true) then
         table.insert(filtered, t)
-      end
     end
+  end
     result = filtered
   end
 
   -- Apply sort
-  if _sort_mode ~= "none" and #result > 1 then
-    -- Shallow copy so we don't reorder _tasks itself
-    local sorted = {}
-    for _, t in ipairs(result) do table.insert(sorted, t) end
+  if _sort_mode == "none" then return result end
+  if #result <= 1 then return result end
+  
+  -- Shallow copy so we don't reorder _tasks itself
+  local sorted = {}
+  for _, t in ipairs(result) do table.insert(sorted, t) end
 
-    if _sort_mode == "priority" then
+  if _sort_mode == "priority" then
       table.sort(sorted, function(a, b)
         return (a.priority or 0) > (b.priority or 0)
-      end)
-    elseif _sort_mode == "due_asc" then
+    end)
+  elseif _sort_mode == "due_asc" then
       table.sort(sorted, function(a, b)
         local da = a.dueDate or ""
         local db = b.dueDate or ""
@@ -311,8 +316,8 @@ _filtered_tasks = function()
         if da == "" then return false end  -- no due → end
         if db == "" then return true end
         return da < db
-      end)
-    elseif _sort_mode == "due_desc" then
+    end)
+  elseif _sort_mode == "due_desc" then
       table.sort(sorted, function(a, b)
         local da = a.dueDate or ""
         local db = b.dueDate or ""
@@ -320,12 +325,12 @@ _filtered_tasks = function()
         if da == "" then return false end
         if db == "" then return true end
         return da > db
-      end)
-    elseif _sort_mode == "title" then
+    end)
+  elseif _sort_mode == "title" then
       table.sort(sorted, function(a, b)
         return (a.title or ""):lower() < (b.title or ""):lower()
-      end)
-    elseif _sort_mode == "created" then
+    end)
+  elseif _sort_mode == "created" then
       table.sort(sorted, function(a, b)
         local ca = a.createdTime or ""
         local cb = b.createdTime or ""
@@ -333,12 +338,11 @@ _filtered_tasks = function()
         if ca == "" then return false end
         if cb == "" then return true end
         return ca > cb  -- newest first
-      end)
-    end
-    result = sorted
+    end)
+  end
   end
 
-  return result
+  return sorted
 end
 
 local function _refresh_buf()
@@ -347,7 +351,7 @@ local function _refresh_buf()
   local task_lines, line_tasks = buf.tasks_to_lines(visible_tasks)
 
   -- Build final lines: title + separator + tasks
-  local title_line = _title()
+  local title_line = _title(visible_tasks)
   local sep_line = string.rep("─", 40)
   local lines = { title_line, sep_line }
   -- Prepend 2 placeholder entries so _line_tasks[row] still maps correctly
@@ -359,13 +363,13 @@ local function _refresh_buf()
       table.insert(lines, "  (no matching tasks)")
     else
       table.insert(lines, "  (no tasks — press s to sync from API)")
-    end
+  end
     table.insert(_line_tasks, false)
   else
     for i, l in ipairs(task_lines) do
       table.insert(lines, l)
       table.insert(_line_tasks, line_tasks[i])
-    end
+  end
   end
 
   buf.set_lines(_task_buf, lines)
@@ -409,14 +413,31 @@ local function _show_hints()
   local win = _panel_win()
   if not win then return end
 
-  -- Close existing
-  if _hint_win and vim.api.nvim_win_is_valid(_hint_win) then
-    vim.api.nvim_win_close(_hint_win, true)
-  end
+  -- Reuse existing buffer if possible
   if _hint_buf and vim.api.nvim_buf_is_valid(_hint_buf) then
-    vim.api.nvim_buf_delete(_hint_buf, { force = true })
+    vim.bo[_hint_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(_hint_buf, 0, -1, false, _HINT_LINES)
+    vim.bo[_hint_buf].modifiable = false
+    if _hint_win and not vim.api.nvim_win_is_valid(_hint_win) then
+      -- Window was closed but buffer exists; reopen window
+      _hint_win = vim.api.nvim_open_win(_hint_buf, false, {
+        relative  = "win",
+        win       = win,
+        row       = vim.api.nvim_win_get_height(win) - 2,
+        col       = 0,
+        width     = vim.api.nvim_win_get_width(win),
+        height    = 2,
+        style     = "minimal",
+        border    = "none",
+        focusable = false,
+        zindex    = 45,
+      })
+      vim.wo[_hint_win].winhighlight = "Normal:TickTickHint"
+  end
+    return
   end
 
+  -- Create only if it doesn't exist
   local win_width  = vim.api.nvim_win_get_width(win)
   local win_height = vim.api.nvim_win_get_height(win)
 
@@ -513,7 +534,7 @@ local function _open_filter_bar()
       local text = line:match("^/%s*(.*)$") or line
       _filter_text = vim.trim(text)
       _refresh_buf()
-    end,
+  end,
   })
 
   local function close_keep()
@@ -521,7 +542,7 @@ local function _open_filter_bar()
     _close_filter_bar()
     if win and vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_set_current_win(win)
-    end
+  end
   end
 
   vim.keymap.set("i", "<CR>",  close_keep, { buffer = fb, noremap = true, silent = true })
@@ -533,6 +554,7 @@ end
 -- ── Tag filter ───────────────────────────────────────────────────────────────
 
 local function _collect_tags()
+  if _tag_cache then return _tag_cache[1], _tag_cache[2] end
   local seen = {}
   local result = {}
   for _, t in ipairs(_tasks) do
@@ -541,16 +563,29 @@ local function _collect_tags()
         if tag ~= vim.NIL and tag ~= "" and not seen[tag] then
           seen[tag] = true
           table.insert(result, tag)
-        end
       end
     end
   end
+  end
   table.sort(result)
-  return result
+  
+  -- Also compute tag counts while we're iterating
+  local tag_counts = {}
+  for _, t in ipairs(_tasks) do
+    if t.tags and type(t.tags) == "table" then
+      for _, tag in ipairs(t.tags) do
+        tag_counts[tag] = (tag_counts[tag] or 0) + 1
+    end
+  end
+  end
+  
+  _tag_cache = { result, tag_counts }
+  return result, tag_counts
 end
 
+
 local function _open_tag_picker()
-  local all_tags = _collect_tags()
+  local all_tags, tag_counts = _collect_tags()
   if #all_tags == 0 then
     _notify("No tags found in current tasks.", vim.log.levels.INFO)
     return
@@ -568,28 +603,21 @@ local function _open_tag_picker()
     prompt = "Filter by tag:",
     format_item = function(item)
       if item == "(clear tag filter)" then return item end
-      local count = 0
-      for _, t in ipairs(_tasks) do
-        if t.tags and type(t.tags) == "table" then
-          for _, tag in ipairs(t.tags) do
-            if tag == item then count = count + 1; break end
-          end
-        end
-      end
+      local count = tag_counts[item] or 0
       return string.format("#%s  (%d tasks)", item, count)
-    end,
+  end,
   }, function(choice)
     if not choice then
       -- Cancelled — refocus panel
       local win = _panel_win()
       if win then vim.api.nvim_set_current_win(win) end
       return
-    end
+  end
     if choice == "(clear tag filter)" then
       _active_tag = nil
     else
       _active_tag = choice
-    end
+  end
     _refresh_buf()
     -- Refocus the panel window
     local win = _panel_win()
@@ -614,7 +642,7 @@ local function _open_sort_picker()
     if not choice then
       if win then vim.api.nvim_set_current_win(win) end
       return
-    end
+  end
     _sort_mode = choice.key
     _refresh_buf()
     if win then vim.api.nvim_set_current_win(win) end
@@ -655,7 +683,7 @@ local function _show_detail(entry)
     vim.keymap.set("n", "e", function()
       vim.cmd("close")
       M._edit_item(entry)
-    end, { buffer = fbuf, silent = true, desc = "TickTick: edit item" })
+  end, { buffer = fbuf, silent = true, desc = "TickTick: edit item" })
     return
   end
 
@@ -663,7 +691,7 @@ local function _show_detail(entry)
     if not ok then
       _notify("Failed to load details:\n" .. output, vim.log.levels.ERROR)
       return
-    end
+  end
     local lines  = vim.split(output, "\n", { plain = true })
     local width  = math.min(70, vim.o.columns - 4)
     local height = math.min(#lines + 2, vim.o.lines - 4)
@@ -686,7 +714,7 @@ local function _show_detail(entry)
     vim.keymap.set("n", "e", function()
       vim.cmd("close")
       M._open_edit_form(entry)
-    end, { buffer = fbuf, silent = true, desc = "TickTick: edit task" })
+  end, { buffer = fbuf, silent = true, desc = "TickTick: edit task" })
   end)
 end
 
@@ -701,7 +729,7 @@ local function _set_buf_keymaps(b)
     -- which-key v3+
     if wk.add then
       wk.add({ { "<leader>", buffer = b, group = false, hidden = true } })
-    end
+  end
   end)
   vim.b[b].which_key_disable = true  -- which-key v2
 
@@ -725,10 +753,10 @@ local function _set_buf_keymaps(b)
       M._edit_item(entry)
     else
       M._open_edit_form(entry)
-    end
+  end
   end, "TickTick: edit")
 
-  km("n", "n", function() M.prompt_add()          end, "TickTick: new task")
+  km("n", "n", function() M.prompt_add()        end, "TickTick: new task")
   km("n", "a", function()
     local entry = _task_at_cursor()
     if not entry then _notify("No task on this line.", vim.log.levels.WARN); return end
@@ -749,18 +777,18 @@ local function _set_buf_keymaps(b)
     }, { title = "Delete" })
     if char == "d" then
       M.delete_current_line()
-    end
+  end
   end, "TickTick: delete…")
 
   km("n", "m",    function() M.move_current_line()   end, "TickTick: move task")
-  km("n", "o",    function() M.open_in_browser()     end, "TickTick: open in browser")
-  km("n", "r",    function() M.refresh()             end, "TickTick: refresh")
-  km("n", "s",    function() _open_sort_picker()    end, "TickTick: sort")
-  km("n", "S",    function() M.sync()               end, "TickTick: sync")
-  km("n", "p",    function() M.switch_project()      end, "TickTick: switch project")
-  km("n", "/",    function() _open_filter_bar()      end, "TickTick: fuzzy filter")
-  km("n", "t",    function() _open_tag_picker()      end, "TickTick: filter by tag")
-  km("n", "q",    function() M.close()               end, "TickTick: close")
+  km("n", "o",    function() M.open_in_browser()   end, "TickTick: open in browser")
+  km("n", "r",    function() M.refresh()           end, "TickTick: refresh")
+  km("n", "s",    function() _open_sort_picker()  end, "TickTick: sort")
+  km("n", "S",    function() M.sync()             end, "TickTick: sync")
+  km("n", "p",    function() M.switch_project()    end, "TickTick: switch project")
+  km("n", "/",    function() _open_filter_bar()    end, "TickTick: fuzzy filter")
+  km("n", "t",    function() _open_tag_picker()    end, "TickTick: filter by tag")
+  km("n", "q",    function() M.close()             end, "TickTick: close")
 end
 
 -- ── Public API ────────────────────────────────────────────────────────────────
@@ -795,14 +823,14 @@ function M.open()
         local ok2, cfg = pcall(vim.json.decode, output)
         if ok2 and type(cfg) == "table" and cfg.default_project then
           M.config.default_project = cfg.default_project
-        end
+      end
         -- Also cache the API mode
         if ok2 and type(cfg) == "table" and cfg.mode then
           _api_mode = cfg.mode
-        end
       end
+    end
       M._open_panel()
-    end)
+  end)
   else
     M._open_panel()
   end
@@ -883,6 +911,7 @@ function M.refresh()
     return
   end
 
+  _tag_cache = nil  -- Invalidate tag cache on refresh
   _refresh_pending = true
   _refresh_queued = false
 
@@ -901,15 +930,15 @@ function M.refresh()
         _refresh_buf()
       else
         _notify("Unexpected output from ticktick", vim.log.levels.WARN)
-      end
+    end
     else
       _notify("ticktick task list failed:\n" .. output, vim.log.levels.ERROR)
-    end
+  end
 
     if _refresh_queued then
       _refresh_queued = false
       vim.schedule(function() M.refresh() end)
-    end
+  end
   end)
 end
 
@@ -921,15 +950,15 @@ function M.prompt_add()
     local add_opts = {}
     if M.config.default_project then
       add_opts.project = M.config.default_project
-    end
+  end
     jobs.task_add(input, add_opts, function(ok, output)
       if ok then
         _notify("Created: " .. input)
         M.refresh()
       else
         _notify("Failed to create task:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -947,8 +976,8 @@ function M.prompt_add_subtask(parent_task)
         M.refresh()
       else
         _notify("Failed to create subtask:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -966,8 +995,8 @@ function M.prompt_add_item(parent_task)
         M.refresh()
       else
         _notify("Failed to add item:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -989,8 +1018,8 @@ function M.done_current_line()
         M.refresh()
       else
         _notify("Failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   else
     jobs.task_done(string.sub(entry.id, 1, 8), function(ok, output)
       if ok then
@@ -998,8 +1027,8 @@ function M.done_current_line()
         M.refresh()
       else
         _notify("Failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end
 end
 
@@ -1031,8 +1060,8 @@ function M.delete_current_line()
         M.refresh()
       else
         _notify("Failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   else
     jobs.task_delete(string.sub(entry.id, 1, 8), function(ok2, output)
       if ok2 then
@@ -1040,8 +1069,8 @@ function M.delete_current_line()
         M.refresh()
       else
         _notify("Failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end
 end
 
@@ -1059,10 +1088,10 @@ local function _get_api_mode(callback)
         _api_mode = mode
       else
         _api_mode = "ticktick"
-      end
+    end
     else
       _api_mode = "ticktick"
-    end
+  end
     callback(_api_mode)
   end)
 end
@@ -1087,8 +1116,8 @@ function M.open_in_browser()
       local ok, err = pcall(vim.ui.open, url)
       if not ok then
         _notify("Could not open browser: " .. tostring(err), vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -1106,7 +1135,7 @@ function M.move_current_line()
     local ok2, projects = pcall(vim.json.decode, output)
     if not ok2 or type(projects) ~= "table" then
       _notify("Unexpected project list output", vim.log.levels.WARN); return
-    end
+  end
     picker.pick_project(projects, { prompt = "Move to project" }, function(p)
       if not p then return end
       jobs.task_move(short_id, { project = p.name }, function(mok, mout)
@@ -1115,9 +1144,9 @@ function M.move_current_line()
           M.refresh()
         else
           _notify("Move failed:\n" .. mout, vim.log.levels.ERROR)
-        end
-      end)
+      end
     end)
+  end)
   end)
 end
 
@@ -1129,7 +1158,7 @@ function M._edit_item(entry)
   vim.ui.input({ prompt = "Item title: ", default = item.title }, function(input)
     if prev_win and vim.api.nvim_win_is_valid(prev_win) then
       vim.api.nvim_set_current_win(prev_win)
-    end
+  end
     if not input or input == "" or input == item.title then return end
     local short_parent = string.sub(parent.id, 1, 8)
     jobs.item_update(short_parent, item.id, input, function(ok, output)
@@ -1138,8 +1167,8 @@ function M._edit_item(entry)
         M.refresh()
       else
         _notify("Update failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -1151,7 +1180,7 @@ function M._open_edit_form(task)
   local function restore()
     if prev_win and vim.api.nvim_win_is_valid(prev_win) then
       vim.schedule(function() vim.api.nvim_set_current_win(prev_win) end)
-    end
+  end
   end
 
   local orig_due_date, orig_due_time = form.split_datetime(task.dueDate)
@@ -1169,17 +1198,17 @@ function M._open_edit_form(task)
 
     if values.title ~= "" and values.title ~= task.title then
       update_opts.title = values.title
-    end
+  end
     if values.priority then
       update_opts.priority = values.priority
-    end
+  end
     if values.desc ~= nil then
       update_opts.desc = values.desc
-    end
+  end
 
     if values.tags ~= orig_tags then
       update_opts.tags = values.tags
-    end
+  end
 
     local new_due_date = vim.trim(values.due_date or "")
     local new_due_time = vim.trim(values.due_time or "")
@@ -1189,8 +1218,8 @@ function M._open_edit_form(task)
         update_opts.clear_due = true
       else
         update_opts.due = due_combined
-      end
     end
+  end
 
     local new_start_date = vim.trim(values.start_date or "")
     local new_start_time = vim.trim(values.start_time or "")
@@ -1200,14 +1229,14 @@ function M._open_edit_form(task)
         update_opts.clear_start = true
       else
         update_opts.start = start_combined
-      end
     end
+  end
 
     if not next(update_opts) then
       restore()
       _notify("No changes.", vim.log.levels.INFO)
       return
-    end
+  end
 
     jobs.task_update(short_id, update_opts, function(ok, output)
       restore()
@@ -1216,8 +1245,8 @@ function M._open_edit_form(task)
         M.refresh()
       else
         _notify("Update failed:\n" .. output, vim.log.levels.ERROR)
-      end
-    end)
+    end
+  end)
   end)
 end
 
@@ -1227,12 +1256,12 @@ function M.switch_project()
     if not ok then
       _notify("Could not fetch projects:\n" .. output, vim.log.levels.ERROR)
       return
-    end
+  end
     local ok2, projects = pcall(vim.json.decode, output)
     if not ok2 or type(projects) ~= "table" then
       _notify("Unexpected project list output", vim.log.levels.WARN)
       return
-    end
+  end
 
     picker.pick_project(projects, { prompt = "Switch project" }, function(p)
       if not p then return end
@@ -1240,7 +1269,7 @@ function M.switch_project()
 
       _notify("Project: " .. p.name)
       M.refresh()  -- refresh will update the title line
-    end)
+  end)
   end)
 end
 
@@ -1253,7 +1282,7 @@ function M.sync()
       M.refresh()
     else
       _notify("Sync failed:\n" .. output, vim.log.levels.ERROR)
-    end
+  end
   end)
 end
 
@@ -1298,12 +1327,12 @@ function M.health()
       vim.health.ok("Last sync: " .. vim.trim(last_sync))
     else
       vim.health.warn("Never synced", { "Run: ticktick sync" })
-    end
+  end
 
     local mode = config_result.stdout:match("Mode:%s+(%w+)")
     if mode then
       vim.health.info("API mode: " .. mode)
-    end
+  end
   end
 
   vim.health.info("Log file: " .. log.path())
