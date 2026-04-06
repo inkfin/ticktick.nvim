@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import typer
@@ -458,10 +458,8 @@ def update_task(
         else:
             # Serialize to the format the API expects
             if dt.tzinfo is None:
-                from datetime import timezone
                 dt = dt.astimezone(timezone.utc)
             else:
-                from datetime import timezone
                 dt = dt.astimezone(timezone.utc)
             fields["dueDate"] = dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
     if clear_start:
@@ -471,7 +469,6 @@ def update_task(
         if dt is None:
             fields["startDate"] = None
         else:
-            from datetime import timezone
             if dt.tzinfo is None:
                 dt = dt.astimezone(timezone.utc)
             else:
