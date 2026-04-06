@@ -204,10 +204,7 @@ class TickTickClient:
         """
         payload = {"id": task_id, "projectId": project_id}
         for key, value in fields.items():
-            if isinstance(value, list):
-                payload[key] = value
-            else:
-                payload[key] = value  # None → JSON null → clears the field
+            payload[key] = value  # None → JSON null → clears the field
         data = self._request("POST", f"/task/{task_id}", json=payload)
         if data is None:
             # API returned empty body — refetch to stay consistent

@@ -75,6 +75,15 @@ def _resolve_project_id(project: str | None) -> str:
     return p_obj.id
 
 
+def _serialize_date_field(raw: str) -> str | None:
+    """Parse a date string and serialize to the API's UTC format, or None to clear."""
+    dt = _parse_due(raw) if raw.strip() else None
+    if dt is None:
+        return None
+    dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
+
+
 def _parse_due(due_str: str) -> datetime | None:
     """Parse natural-language or ISO due date string."""
     if not due_str:
@@ -452,28 +461,11 @@ def update_task(
     if clear_due:
         fields["dueDate"] = None
     elif due is not None:
-        dt = _parse_due(due) if due.strip() else None
-        if dt is None:
-            fields["dueDate"] = None
-        else:
-            # Serialize to the format the API expects
-            if dt.tzinfo is None:
-                dt = dt.astimezone(timezone.utc)
-            else:
-                dt = dt.astimezone(timezone.utc)
-            fields["dueDate"] = dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
+        fields["dueDate"] = _serialize_date_field(due)
     if clear_start:
         fields["startDate"] = None
     elif start is not None:
-        dt = _parse_due(start) if start.strip() else None
-        if dt is None:
-            fields["startDate"] = None
-        else:
-            if dt.tzinfo is None:
-                dt = dt.astimezone(timezone.utc)
-            else:
-                dt = dt.astimezone(timezone.utc)
-            fields["startDate"] = dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
+        fields["startDate"] = _serialize_date_field(start)
     if tags is not None:
         if tags.strip() == "":
             fields["tags"] = []
