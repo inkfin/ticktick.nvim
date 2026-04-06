@@ -176,13 +176,42 @@ class TickTickClient:
         # Always omit `id` on creation — the server assigns it
         payload = task.model_dump(mode="json", exclude_none=True, exclude={"id"})
         data = self._request("POST", "/task", json=payload)
+        if data is None:
+            return task
         return Task(**data)
 
     def update_task(self, task: Task) -> Task:
+        """Update a task by sending the full model (use for edit-the-whole-task flows).
+
+        For surgical updates (only specific fields), prefer update_task_fields().
+        """
         if not task.id:
             raise ValueError("Task must have an id to update.")
         payload = task.model_dump(mode="json", exclude_none=True)
         data = self._request("POST", f"/task/{task.id}", json=payload)
+        if data is None:
+            return task
+        return Task(**data)
+
+    def update_task_fields(self, task_id: str, project_id: str, fields: dict) -> Task:
+        """Update only specific fields of a task.
+
+        *fields* is a dict of API field names to values.  A value of None means
+        "clear this field" and is sent as JSON null.  Fields not present in
+        *fields* are left untouched on the server.
+
+        The API requires ``id`` and ``projectId`` in the body.
+        """
+        payload = {"id": task_id, "projectId": project_id}
+        for key, value in fields.items():
+            if isinstance(value, list):
+                payload[key] = value
+            else:
+                payload[key] = value  # None → JSON null → clears the field
+        data = self._request("POST", f"/task/{task_id}", json=payload)
+        if data is None:
+            # API returned empty body — refetch to stay consistent
+            return Task(**payload)  # type: ignore[arg-type]
         return Task(**data)
 
     def move_task(self, task_id: str, from_project_id: str, to_project_id: str) -> None:

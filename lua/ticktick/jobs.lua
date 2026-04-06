@@ -91,6 +91,15 @@ function M.item_done(task_id, item_id, on_done)
   M.run({ "task", "item-done", task_id, item_id }, on_done)
 end
 
+--- Add a new checklist item to a task.
+---@param task_id   string  Parent task short id
+---@param title     string  Item title
+---@param on_done   fun(ok: boolean, output: string)
+function M.item_add(task_id, title, on_done)
+  log.info("item_add", task_id, title)
+  M.run({ "task", "item-add", task_id, title }, on_done)
+end
+
 --- Update a single checklist item's title.
 ---@param task_id   string
 ---@param item_id   string
@@ -119,17 +128,20 @@ end
 
 --- Update task fields non-interactively.
 ---@param task_id   string
----@param opts      table  Optional keys: title, priority, due, note, clear_due
+---@param opts      table  Optional keys: title, priority, due, start, tags, desc, clear_due, clear_start
 ---@param on_done   fun(ok: boolean, output: string)
 function M.task_update(task_id, opts, on_done)
   opts = opts or {}
   log.info("task_update", task_id, opts)
   local args = { "task", "update", task_id }
-  if opts.title    then vim.list_extend(args, { "--title",    opts.title })    end
-  if opts.priority then vim.list_extend(args, { "--priority", opts.priority }) end
-  if opts.due      then vim.list_extend(args, { "--due",      opts.due })      end
-  if opts.desc     then vim.list_extend(args, { "--desc",     opts.desc })     end
-  if opts.clear_due then table.insert(args, "--clear-due")                     end
+  if opts.title       then vim.list_extend(args, { "--title",    opts.title })    end
+  if opts.priority    then vim.list_extend(args, { "--priority", opts.priority }) end
+  if opts.due         then vim.list_extend(args, { "--due",      opts.due })      end
+  if opts.start       then vim.list_extend(args, { "--start",    opts.start })    end
+  if opts.tags        then vim.list_extend(args, { "--tags",     opts.tags })     end
+  if opts.desc        then vim.list_extend(args, { "--desc",     opts.desc })     end
+  if opts.clear_due   then table.insert(args, "--clear-due")                      end
+  if opts.clear_start then table.insert(args, "--clear-start")                    end
   M.run(args, on_done)
 end
 

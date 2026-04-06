@@ -1,44 +1,86 @@
---- ticktick.buf — render tasks into a Neovim scratch buffer and parse lines back.
+--- ticktick.buf — render tasks into buffer lines and parse them back.
 ---
---- Buffer line format (one task per line):
----   [id8]  [ ] title  !priority  @due
----
---- Examples:
----   [a1b2c3d4]  [ ] Buy milk  !high  @2025-06-01   (depth 0)
----   [e5f6a7b8]  └─ [ ] Sub-task                    (depth 1: └─ at col 12)
----   [c3d4e5f6]      └─ [ ] Sub-sub-task             (depth 2: └─ at col 16)
----               └─ [x] checklist item               (no id; col 0-11 blank)
+--- Line format (icon-based, no visible ID):
+---   ○  Buy milk  ↑  @06-15  #errand        (active, high priority)
+---   ✓  Old task  ↓  @06-01                  (completed, low priority)
+---     └─ ○  Sub-task                        (subtask, depth 1)
+---         └─ ✓  checklist item              (checklist item)
 
 local M = {}
 
-local PRIORITY_LABEL = { [0] = "", [1] = "!low", [3] = "!med", [5] = "!high" }
+-- ── Icons ────────────────────────────────────────────────────────────────────
 
---- Format a single task (or subtask) into one line string.
---- depth 0 → [id8]  [ ] title
---- depth 1 →     [id8]  [ ] title   (4 spaces per level, no tree character)
+M.ICON_ACTIVE    = "○"
+M.ICON_DONE      = "✓"
+M.ICON_TREE      = "└─"
+M.ICON_CHECK_OFF = "☐"
+M.ICON_CHECK_ON  = "☑"
+
+M.PRI_ICON = {
+  [0] = "",        -- none
+  [1] = " !",     -- low
+  [3] = " !!",    -- medium
+  [5] = " !!!",   -- high
+}
+
+-- ── Helpers ──────────────────────────────────────────────────────────────────
+
+--- Format a due date for display: @MM-DD (or @YYYY-MM-DD if different year).
+---@param dt_str string|nil
+---@return string
+local function _short_due(dt_str)
+  if not dt_str or dt_str == "" or dt_str == vim.NIL then return "" end
+  local s = tostring(dt_str)
+  local y, m, d = s:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)")
+  if not y then return "" end
+  local cur_year = os.date("%Y")
+  if y == cur_year then
+    return "@" .. m .. "-" .. d
+  end
+  return "@" .. y .. "-" .. m .. "-" .. d
+end
+
+--- Format a single task (or subtask) into one display line.
 ---@param t      table   task object
----@param depth  integer 0 = top-level, 1 = first subtask level, …
+---@param depth  integer 0 = top-level, 1+ = subtask
 ---@return string
 local function _task_line(t, depth)
-  local short_id = string.sub(t.id or "", 1, 8)
-  local check    = (t.status == 2) and "x" or " "
-  local pri      = PRIORITY_LABEL[t.priority] or ""
-  local due      = ""
-  if t.dueDate and t.dueDate ~= vim.NIL and t.dueDate ~= "" then
-    due = "@" .. string.sub(tostring(t.dueDate), 1, 10)
+  local icon = (t.status == 2) and M.ICON_DONE or M.ICON_ACTIVE
+  local pri  = M.PRI_ICON[t.priority] or ""
+  local due  = _short_due(t.dueDate)
+
+  -- Tags
+  local tags_str = ""
+  if t.tags and type(t.tags) == "table" and #t.tags > 0 then
+    local tag_parts = {}
+    for _, tag in ipairs(t.tags) do
+      if tag ~= vim.NIL and tag ~= "" then
+        table.insert(tag_parts, "#" .. tag)
+      end
+    end
+    if #tag_parts > 0 then
+      tags_str = table.concat(tag_parts, " ")
+    end
   end
-  local indent = string.rep("    ", depth)
-  local prefix = indent .. string.format("[%s]  [%s] ", short_id, check)
-  local parts  = { prefix .. t.title }
-  if pri ~= "" then table.insert(parts, "  " .. pri) end
-  if due ~= "" then table.insert(parts, "  " .. due) end
+
+  local indent = string.rep("  ", depth)
+  if depth > 0 then
+    indent = indent .. M.ICON_TREE .. " "
+  end
+
+  local parts = { indent .. icon .. "  " .. (t.title or "") }
+  if pri ~= ""      then table.insert(parts, pri) end
+  if due ~= ""      then table.insert(parts, "  " .. due) end
+  if tags_str ~= "" then table.insert(parts, "  " .. tags_str) end
   return table.concat(parts)
 end
+
+-- ── Public API ───────────────────────────────────────────────────────────────
 
 --- Render a list of task objects (decoded JSON) into buffer lines.
 --- Subtasks (parentId set) are rendered indented directly below their parent.
 --- Checklist items (task.items[]) are rendered as further-indented rows.
----@param tasks table[]   Each element has: id, title, priority, dueDate, status, parentId?, items?
+---@param tasks table[]
 ---@return string[], table[]   lines, line_tasks (parallel arrays)
 function M.tasks_to_lines(tasks)
   local lines      = {}
@@ -58,7 +100,7 @@ function M.tasks_to_lines(tasks)
   end
 
   -- Collect subtasks per parent
-  local children = {}  -- parent_id → list of child tasks
+  local children = {}
   for _, t in ipairs(tasks) do
     local pid = t.parentId
     if pid and pid ~= vim.NIL and pid ~= "" and by_id[pid] then
@@ -71,16 +113,12 @@ function M.tasks_to_lines(tasks)
     table.insert(lines,      _task_line(t, depth))
     table.insert(line_tasks, t)
 
-    -- Checklist items (embedded, no own task id).
-    -- They sit one level deeper than the task that owns them.
+    -- Checklist items (embedded, no own task id) — use ☐/☑ to distinguish from subtasks
     if t.items and #t.items > 0 then
-      local item_indent = " " .. string.rep("    ", depth) .. "└─ "
-      -- "            " = 12 spaces to align with the [ ] column of the owning task
-      local id_placeholder = string.rep(" ", 12)
+      local item_indent = string.rep("  ", depth + 1) .. "  "
       for _, item in ipairs(t.items) do
-        local item_check = (item.status ~= 0) and "x" or " "
-        table.insert(lines,
-          id_placeholder .. item_indent .. string.format("[%s] %s", item_check, item.title))
+        local item_icon = (item.status ~= 0) and M.ICON_CHECK_ON or M.ICON_CHECK_OFF
+        table.insert(lines, item_indent .. item_icon .. "  " .. item.title)
         table.insert(line_tasks, { _is_item = true, item = item, parent = t })
       end
     end
@@ -101,18 +139,21 @@ function M.tasks_to_lines(tasks)
 end
 
 --- Parse a buffer line back into {id, done}.
---- Returns nil for checklist-item lines (which have no leading [id]).
---- Handles both depth-0 "[id8]  [ ] title" and depth-N "[id8]  └─ … [ ] title".
+--- With the new icon format, we rely on _line_tasks for ID lookup.
+--- This is kept as a fallback for edge cases.
 ---@param  line string
----@return {id: string, done: boolean}|nil
+---@return {done: boolean}|nil
 function M.parse_line(line)
-  local id, check = string.match(line, "^%s*%[([%w]+)%]%s+%[([x ])%]")
-  if not id then return nil end
-  return { id = id, done = check == "x" }
+  if line:find(M.ICON_DONE, 1, true) then
+    return { done = true }
+  elseif line:find(M.ICON_ACTIVE, 1, true) then
+    return { done = false }
+  end
+  return nil
 end
 
 --- Create or reuse a scratch buffer for TickTick tasks.
----@param name string   Buffer name, e.g. "TickTick: Inbox"
+---@param name string   Buffer name
 ---@return integer      Buffer handle
 function M.get_or_create_buf(name)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -121,7 +162,7 @@ function M.get_or_create_buf(name)
     end
   end
 
-  local b = vim.api.nvim_create_buf(false, true)  -- unlisted, scratch
+  local b = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(b, name)
   vim.bo[b].filetype   = "ticktick"
   vim.bo[b].buftype    = "nofile"
@@ -138,19 +179,6 @@ function M.set_lines(bufnr, lines)
   vim.bo[bufnr].modifiable = true
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
   vim.bo[bufnr].modifiable = false
-end
-
---- Open *bufnr* in a right vertical split, or focus its existing window.
----@param bufnr integer
-function M.open_in_split(bufnr)
-  for _, win in ipairs(vim.api.nvim_list_wins()) do
-    if vim.api.nvim_win_get_buf(win) == bufnr then
-      vim.api.nvim_set_current_win(win)
-      return
-    end
-  end
-  vim.cmd("botright vsplit")
-  vim.api.nvim_win_set_buf(0, bufnr)
 end
 
 return M

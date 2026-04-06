@@ -209,10 +209,12 @@ def list_tasks(
         out = []
         for t in all_tasks:
             d = t.model_dump(mode="json")
-            # Replace UTC dueDate with local datetime so the plugin displays
+            # Replace UTC dates with local datetime so the plugin displays
             # the same date the TickTick web UI shows (local timezone).
             if t.due_local:
                 d["dueDate"] = t.due_local.strftime("%Y-%m-%dT%H:%M:%S")
+            if t.start_local:
+                d["startDate"] = t.start_local.strftime("%Y-%m-%dT%H:%M:%S")
             out.append(d)
         sys.stdout.write(json.dumps(out, default=str) + "\n")
     else:
@@ -230,17 +232,18 @@ def add_task(
 ):
     """Create a new task."""
     cache.init()
-    project_id = _resolve_project_id(project)
 
     parent_id: str | None = None
     if parent:
         parent_id = _resolve_id(parent)
-        # Inherit the parent's project when not explicitly set
-        if not project_id:
-            parent_tasks = cache.get_tasks(include_completed=False)
-            parent_task = next((t for t in parent_tasks if t.id == parent_id), None)
-            if parent_task:
-                project_id = parent_task.projectId
+
+    # Subtasks always inherit the parent's project.
+    if parent_id:
+        parent_tasks = cache.get_tasks(include_completed=False)
+        parent_task = next((t for t in parent_tasks if t.id == parent_id), None)
+        project_id = parent_task.projectId if parent_task else ""
+    else:
+        project_id = _resolve_project_id(project)
 
     task = Task(
         title=title,
@@ -415,11 +418,14 @@ def update_task(
     title:        Optional[str] = typer.Option(None,  "--title",   "-t", help="New title"),
     priority:     Optional[str] = typer.Option(None,  "--priority","-P", help="none|low|med|high"),
     due:          Optional[str] = typer.Option(None,  "--due",     "-d", help="Due date, e.g. 'tomorrow', '2025-06-01', '' to clear"),
+    start:        Optional[str] = typer.Option(None,  "--start",   "-S", help="Start date, e.g. 'tomorrow', '2025-06-01T14:30', '' to clear"),
+    tags:         Optional[str] = typer.Option(None,  "--tags",          help="Comma-separated tags (replaces existing), '' to clear"),
     desc:         Optional[str] = typer.Option(None,  "--desc",    "-n", help="Details/description (web UI 'Details' field, replaces existing)"),
     clear_due:    bool          = typer.Option(False, "--clear-due",      help="Remove due date"),
+    clear_start:  bool          = typer.Option(False, "--clear-start",    help="Remove start date"),
     move_project: Optional[str] = typer.Option(None,  "--move-project",  help="Move task to a different project (name or ID)"),
 ):
-    """Update task fields non-interactively (title, priority, due, notes, move)."""
+    """Update task fields non-interactively (title, priority, due, start, tags, notes, move)."""
     cache.init()
     full_id = _resolve_id(task_id)
     tasks = cache.get_tasks(include_completed=False)
@@ -429,32 +435,58 @@ def update_task(
         raise typer.Exit(1)
 
     original_project_id = task.projectId
-    changed = False  # tracks only regular field changes (title/priority/due/desc)
+
+    # Build a patch dict of only the fields the user wants to change.
+    # This avoids sending null for fields that should stay untouched
+    # (e.g. startDate on a due-date-only task).
+    fields: dict = {}
 
     if title is not None:
-        task.title = title
-        changed = True
+        fields["title"] = title
     if priority is not None:
         pri = _PRIORITY_MAP.get(priority.lower())
         if pri is None:
             console.print(f"[red]Unknown priority '{priority}'. Use: none|low|med|high[/red]")
             raise typer.Exit(1)
-        task.priority = pri
-        changed = True
+        fields["priority"] = int(pri)
     if clear_due:
-        task.dueDate = None
-        changed = True
+        fields["dueDate"] = None
     elif due is not None:
-        task.dueDate = _parse_due(due) if due.strip() else None
-        changed = True
+        dt = _parse_due(due) if due.strip() else None
+        if dt is None:
+            fields["dueDate"] = None
+        else:
+            # Serialize to the format the API expects
+            if dt.tzinfo is None:
+                from datetime import timezone
+                dt = dt.astimezone(timezone.utc)
+            else:
+                from datetime import timezone
+                dt = dt.astimezone(timezone.utc)
+            fields["dueDate"] = dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
+    if clear_start:
+        fields["startDate"] = None
+    elif start is not None:
+        dt = _parse_due(start) if start.strip() else None
+        if dt is None:
+            fields["startDate"] = None
+        else:
+            from datetime import timezone
+            if dt.tzinfo is None:
+                dt = dt.astimezone(timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            fields["startDate"] = dt.strftime("%Y-%m-%dT%H:%M:%S+0000")
+    if tags is not None:
+        if tags.strip() == "":
+            fields["tags"] = []
+        else:
+            fields["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
     if desc is not None:
         if task.kind == "CHECKLIST":
-            task.desc = desc or None
-            task.content = None
+            fields["desc"] = desc or None
         else:
-            task.content = desc or None
-            task.desc = None
-        changed = True
+            fields["content"] = desc or None
 
     # Resolve move target up front
     new_project_id: str | None = None
@@ -464,15 +496,15 @@ def update_task(
             console.print(f"[red]Project '{move_project}' not found in cache.[/red]")
             raise typer.Exit(1)
 
-    if not changed and new_project_id is None:
+    if not fields and new_project_id is None:
         console.print("[dim]Nothing to update.[/dim]")
         return
 
     try:
         with make_client() as client:
-            # 1. Regular field updates (title / priority / due / desc)
-            if changed:
-                task = client.update_task(task)
+            # 1. Surgical field update — only sends changed fields
+            if fields:
+                task = client.update_task_fields(full_id, task.projectId, fields)
 
             # 2. Project move — requires the dedicated /task/move endpoint;
             #    simply changing projectId in an update call is silently ignored.
@@ -492,7 +524,7 @@ def item_done(
     task_id: str = typer.Argument(..., help="Parent task ID (full or 8-char prefix)"),
     item_id: str = typer.Argument(..., help="Checklist item ID"),
 ):
-    """Mark a single checklist item as completed."""
+    """Toggle a checklist item between completed and active."""
     cache.init()
     full_id = _resolve_id(task_id)
     tasks = cache.get_tasks(include_completed=False)
@@ -506,12 +538,41 @@ def item_done(
         console.print(f"[red]Item {item_id!r} not found on task {task_id!r}.[/red]")
         raise typer.Exit(1)
 
-    item.status = 1
+    item.status = 0 if item.status != 0 else 1
+    verb = "Completed" if item.status == 1 else "Reopened"
     try:
         with make_client() as client:
             updated = client.update_task(task)
         cache.upsert_task(updated)
-        console.print(f"[green]✓[/green] Completed item: [bold]{item.title}[/bold]")
+        console.print(f"[green]✓[/green] {verb} item: [bold]{item.title}[/bold]")
+    except Exception as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("item-add")
+def item_add(
+    task_id: str = typer.Argument(..., help="Parent task ID (full or 8-char prefix)"),
+    title:   str = typer.Argument(..., help="Checklist item title"),
+):
+    """Add a new checklist item to a task."""
+    cache.init()
+    full_id = _resolve_id(task_id)
+    tasks = cache.get_tasks(include_completed=False)
+    task = next((t for t in tasks if t.id == full_id), None)
+    if not task:
+        console.print(f"[red]Task {task_id!r} not found in cache.[/red]")
+        raise typer.Exit(1)
+
+    from ticktick.models import ChecklistItem
+    new_item = ChecklistItem(id="", title=title, status=0, sortOrder=0)
+    task.items.append(new_item)
+
+    try:
+        with make_client() as client:
+            updated = client.update_task(task)
+        cache.upsert_task(updated)
+        console.print(f"[green]✓[/green] Added item: [bold]{title}[/bold]")
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(1)

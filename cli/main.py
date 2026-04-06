@@ -102,18 +102,34 @@ def sync(
 
 
 @app.command("config")
-def show_config():
+def show_config(
+    json_out: bool = typer.Option(False, "--json", help="Output as JSON (for scripts/plugins)"),
+):
     """Show current configuration (mode, default project, etc.)."""
     from ticktick.config import get_default_project, _CONFIG_FILE
 
     mode = get_mode()
     default_project = get_default_project()
+    last = cache.last_synced()
+
+    if json_out:
+        import json
+        import sys
+        import time as _time
+        data = {
+            "mode": mode,
+            "config_file": str(_CONFIG_FILE),
+            "default_project": default_project,
+            "last_synced": last,
+            "last_synced_str": _time.strftime('%Y-%m-%d %H:%M:%S', _time.localtime(last)) if last else None,
+        }
+        sys.stdout.write(json.dumps(data) + "\n")
+        return
 
     console.print(f"  Mode:            [bold]{mode}[/bold]")
     console.print(f"  Config file:     {_CONFIG_FILE}")
     console.print(f"  Default project: {default_project or '[dim]not set[/dim]'}")
 
-    last = cache.last_synced()
     if last:
         import time
         console.print(f"  Last sync:       {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last))}")
